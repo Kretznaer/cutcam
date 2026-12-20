@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.5.3"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -1217,6 +1217,7 @@ class Canvas(QtWidgets.QGraphicsView):
     sig_tool_done = pyqtSignal()
     sig_cut_point = pyqtSignal(float, float, float)          # x, y, tolerancia (mm)
     sig_cut_line = pyqtSignal(float, float, float, float)    # cuchilla
+    sig_resize_info = pyqtSignal(float, float)               # ancho, alto mientras se escala
 
     DRAG_TOOLS = ("line", "rect", "ellipse", "polygon")
 
@@ -1237,6 +1238,12 @@ class Canvas(QtWidgets.QGraphicsView):
         self._start = None
         self._pts = []
         self._temp = None
+        # tiradores de redimensionado (los conecta la ventana principal)
+        self.get_sel = None        # () -> lista de objetos seleccionados
+        self.get_rect = None       # (items) -> QRectF de la selección
+        self.keep_ratio = None     # () -> bool (casilla "Mantener proporción")
+        self._resize = None
+        self.setViewportUpdateMode(QtWidgets.QGraphicsView.FullViewportUpdate)
 
     # ── herramientas ──
     def set_tool(self, tool):
@@ -1308,12 +1315,114 @@ class Canvas(QtWidgets.QGraphicsView):
     def _px_to_mm(self, px):
         return px / max(abs(self.transform().m11()), 1e-6)
 
+    # ── tiradores para escalar con el ratón ──
+    HANDLE_PX = 9
+    # nombre: (hx, hy)  hx: -1 izq / +1 der / 0;  hy: -1 abajo / +1 arriba / 0  (Y hacia arriba)
+    HANDLES = {"tl": (-1, 1), "t": (0, 1), "tr": (1, 1), "r": (1, 0),
+               "br": (1, -1), "b": (0, -1), "bl": (-1, -1), "l": (-1, 0)}
+    CURSORS = {"tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor, "tr": Qt.SizeBDiagCursor,
+               "bl": Qt.SizeBDiagCursor, "l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor,
+               "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor}
+
+    def _sel_and_rect(self):
+        if self.tool != "select" or self.get_sel is None:
+            return [], None
+        items = self.get_sel()
+        if not items:
+            return [], None
+        return items, self.get_rect(items)
+
+    def _handle_points(self, r):
+        cx, cy = r.center().x(), r.center().y()
+        xs = {-1: r.left(), 0: cx, 1: r.right()}
+        ys = {-1: r.top(), 0: cy, 1: r.bottom()}       # top() = Y mínima (abajo en pantalla)
+        pts = {}
+        for name, (hx, hy) in self.HANDLES.items():
+            if r.width() < 1e-6 and hx != 0:
+                continue                                 # línea vertical: solo arriba/abajo
+            if r.height() < 1e-6 and hy != 0:
+                continue                                 # línea horizontal: solo izq./der.
+            if r.width() < 1e-6 and r.height() < 1e-6:
+                continue
+            pts[name] = QtCore.QPointF(xs[hx], ys[hy])
+        return pts
+
+    def _handle_at(self, pos):
+        items, r = self._sel_and_rect()
+        if r is None:
+            return None, items, r
+        for name, p in self._handle_points(r).items():
+            q = self.mapFromScene(p)
+            if abs(q.x() - pos.x()) <= self.HANDLE_PX and abs(q.y() - pos.y()) <= self.HANDLE_PX:
+                return name, items, r
+        return None, items, r
+
+    def drawForeground(self, painter, rect):
+        items, r = self._sel_and_rect()
+        if r is None:
+            return
+        k = self._px_to_mm(1)
+        pen = QtGui.QPen(QtGui.QColor("#1e88e5"))
+        pen.setCosmetic(True)
+        if len(items) > 1:
+            pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(r)
+        pen.setStyle(Qt.SolidLine)
+        painter.setPen(pen)
+        painter.setBrush(QtGui.QColor("#ffffff"))
+        h = self.HANDLE_PX * k
+        for p in self._handle_points(r).values():
+            painter.drawRect(QtCore.QRectF(p.x() - h / 2, p.y() - h / 2, h, h))
+
+    def _do_resize(self, e):
+        R = self._resize
+        p = self.mapToScene(e.pos())
+        hx, hy = self.HANDLES[R["handle"]]
+        r0 = R["rect"]
+        ax = r0.right() if hx == -1 else r0.left()
+        ay = r0.bottom() if hy == -1 else r0.top()
+        kx = ky = 1.0
+        if hx != 0 and r0.width() > 1e-6:
+            kx = max((p.x() - ax) * hx, 0.2) / r0.width()
+        if hy != 0 and r0.height() > 1e-6:
+            ky = max((p.y() - ay) * hy, 0.2) / r0.height()
+        prop = bool(self.keep_ratio and self.keep_ratio())
+        if e.modifiers() & Qt.ShiftModifier:
+            prop = not prop                     # Shift invierte "Mantener proporción"
+        if prop:
+            if hx != 0 and hy != 0:
+                kx = ky = kx if abs(kx - 1) >= abs(ky - 1) else ky
+            elif hx != 0:
+                ky = kx
+            else:
+                kx = ky
+        px = ax if hx != 0 else r0.center().x()
+        py = ay if hy != 0 else r0.center().y()
+        for it, T0, P0 in R["orig"]:
+            it.setTransform(T0)
+            it.setPos(P0)
+            ri = it.scene_rect()
+            it.setTransform(QtGui.QTransform.fromScale(T0.m11() * kx, T0.m22() * ky))
+            r1 = it.scene_rect()
+            it.moveBy(px + (ri.left() - px) * kx - r1.left(), py + (ri.top() - py) * ky - r1.top())
+        nr = self.get_rect([o[0] for o in R["orig"]])
+        self.sig_resize_info.emit(nr.width(), nr.height())
+        self.viewport().update()
+
     def mousePressEvent(self, e):
         DesignItem.pick_width = self._px_to_mm(10)
         if self.tool == "cut" and e.button() == Qt.LeftButton:
             self._start = self._scene_pt(e)
             self._press_px = e.pos()
             return
+        if self.tool == "select" and e.button() == Qt.LeftButton:
+            name, items, r = self._handle_at(e.pos())
+            if name:
+                self._resize = dict(handle=name, rect=QtCore.QRectF(r),
+                                    orig=[(it, it.transform(), it.pos()) for it in items])
+                return
         if e.button() == Qt.MiddleButton:
             self._pan = e.pos()
             self.viewport().setCursor(Qt.ClosedHandCursor)
@@ -1343,6 +1452,12 @@ class Canvas(QtWidgets.QGraphicsView):
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
+        if self._resize is not None:
+            self._do_resize(e)
+            return
+        if self.tool == "select" and not e.buttons():
+            name, _, _ = self._handle_at(e.pos())
+            self.viewport().setCursor(self.CURSORS[name] if name else Qt.ArrowCursor)
         if self._pan is not None:
             d = e.pos() - self._pan
             self._pan = e.pos()
@@ -1365,6 +1480,11 @@ class Canvas(QtWidgets.QGraphicsView):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if self._resize is not None and e.button() == Qt.LeftButton:
+            self._do_resize(e)
+            self._resize = None
+            self.viewport().update()
+            return
         if e.button() == Qt.MiddleButton:
             self._pan = None
             self.viewport().setCursor(Qt.ArrowCursor if self.tool == "select" else Qt.CrossCursor)
@@ -1420,6 +1540,70 @@ class Canvas(QtWidgets.QGraphicsView):
 
     def dropEvent(self, e):
         self.sig_files.emit([u.toLocalFile() for u in e.mimeData().urls()])
+
+
+class LayerTable(QtWidgets.QTableWidget):
+    """Tabla de capas que se reordena arrastrando la celda del color."""
+    sig_row_moved = pyqtSignal(int, int)
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self._drag_row = None
+        self._press = None
+        self._dragging = False
+        self._line = QtWidgets.QFrame(self.viewport())
+        self._line.setFrameShape(QtWidgets.QFrame.HLine)
+        self._line.setStyleSheet("background:#1e88e5;")
+        self._line.setFixedHeight(3)
+        self._line.hide()
+        self.viewport().setMouseTracking(True)
+
+    def _target(self, y):
+        r = self.rowAt(y)
+        if r < 0:
+            return self.rowCount()
+        rect = self.visualRect(self.model().index(r, 0))
+        return r + (1 if y > rect.center().y() else 0)
+
+    def mousePressEvent(self, e):
+        idx = self.indexAt(e.pos())
+        if e.button() == Qt.LeftButton and idx.isValid() and idx.column() == 0:
+            self._drag_row, self._press, self._dragging = idx.row(), e.pos(), False
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._drag_row is None:
+            idx = self.indexAt(e.pos())
+            self.viewport().setCursor(Qt.OpenHandCursor if idx.isValid() and idx.column() == 0
+                                      else Qt.ArrowCursor)
+            return super().mouseMoveEvent(e)
+        if not self._dragging and (e.pos() - self._press).manhattanLength() > 6:
+            self._dragging = True
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+        if self._dragging:
+            t = self._target(e.pos().y())
+            if t < self.rowCount():
+                y = self.visualRect(self.model().index(t, 0)).top()
+            else:
+                y = self.visualRect(self.model().index(self.rowCount() - 1, 0)).bottom()
+            self._line.setGeometry(0, max(0, y - 1), self.viewport().width(), 3)
+            self._line.show()
+            self._line.raise_()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag_row is not None and self._dragging:
+            t = self._target(e.pos().y())
+            src = self._drag_row
+            dst = t - 1 if t > src else t
+            self._line.hide()
+            self._drag_row, self._dragging = None, False
+            self.viewport().setCursor(Qt.ArrowCursor)
+            if dst != src:
+                self.sig_row_moved.emit(src, dst)
+            return
+        self._drag_row, self._dragging = None, False
+        self._line.hide()
+        super().mouseReleaseEvent(e)
 
 
 class TextDialog(QtWidgets.QDialog):
@@ -1773,6 +1957,11 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QShortcut(QtGui.QKeySequence.Delete, self, self.delete_selected)
         QtWidgets.QShortcut(QtGui.QKeySequence.SelectAll, self, self.select_all)
         self.canvas.sig_cut_point.connect(self.cut_at_point)
+        self.canvas.get_sel = self.selected_items
+        self.canvas.get_rect = self.selection_rect
+        self.canvas.keep_ratio = lambda: self.chk_lock.isChecked()
+        self.canvas.sig_resize_info.connect(
+            lambda w, h: self.statusBar().showMessage(f"Tamaño: {w:.2f} × {h:.2f} mm", 1500))
         self.canvas.sig_cut_line.connect(self.cut_along_line)
         QtCore.QTimer.singleShot(0, self.fit_view)
 
@@ -1870,9 +2059,11 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addWidget(QtWidgets.QLabel("Escala X:"), 2, 0); f.addWidget(self.sp_sx, 2, 1)
         f.addWidget(QtWidgets.QLabel("Escala Y:"), 2, 2); f.addWidget(self.sp_sy, 2, 3)
         f.addWidget(self.chk_lock, 3, 0, 1, 2)
-        b_pct = QtWidgets.QPushButton("Aplicar escala")
-        b_pct.clicked.connect(self.scale_percent)
-        f.addWidget(b_pct, 3, 2, 1, 2)
+        self.sp_sx.setToolTip("Escala en X (horizontal). Escribe el % y pulsa Enter.")
+        self.sp_sy.setToolTip("Escala en Y (vertical). Escribe el % y pulsa Enter.")
+        for sp in (self.sp_sx, self.sp_sy):
+            sp.setKeyboardTracking(False)
+            sp.lineEdit().returnPressed.connect(self.scale_percent)
 
         def lock_changed(on):
             self.sp_sy.setEnabled(not on)
@@ -1895,9 +2086,10 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addWidget(self._build_image_group())
 
         # Tabla de capas
-        g2 = QtWidgets.QGroupBox("Capas (se ejecutan de arriba hacia abajo)")
+        g2 = QtWidgets.QGroupBox("Capas (de arriba hacia abajo; arrastra el color para reordenar)")
         v2 = QtWidgets.QVBoxLayout(g2)
-        self.tbl = QtWidgets.QTableWidget(0, 5)
+        self.tbl = LayerTable(0, 5)
+        self.tbl.sig_row_moved.connect(self.move_layer_to)
         self.tbl.setHorizontalHeaderLabels(["Color", "Activa", "Velocidad", "Potencia %", "Pasadas"])
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
@@ -1906,15 +2098,11 @@ class MainWindow(QtWidgets.QMainWindow):
         hh.setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         v2.addWidget(self.tbl)
         h = QtWidgets.QHBoxLayout()
-        bu = QtWidgets.QPushButton("▲ Subir")
-        bd = QtWidgets.QPushButton("▼ Bajar")
-        bu.clicked.connect(lambda: self.move_layer(-1))
-        bd.clicked.connect(lambda: self.move_layer(1))
-        bs = QtWidgets.QPushButton("Seleccionar trazos")
+        bs = QtWidgets.QPushButton("Seleccionar trazos de la capa")
         bs.setToolTip("Selecciona en el lienzo todos los trazos de la capa marcada")
         bs.clicked.connect(lambda: self.tbl.currentRow() >= 0 and
                            self.select_layer(self.layers[self.tbl.currentRow()].color))
-        h.addWidget(bu); h.addWidget(bd); h.addWidget(bs)
+        h.addWidget(bs)
         self.tbl.cellDoubleClicked.connect(
             lambda r, c: c == 0 and self.edit_layer(self.layers[r].color))
         v2.addLayout(h)
@@ -2732,6 +2920,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 it.update()
         self.on_items_changed()
 
+    def move_layer_to(self, src, dst):
+        if not (0 <= src < len(self.layers)) or src == dst:
+            return
+        lay = self.layers.pop(src)
+        dst = max(0, min(dst, len(self.layers)))
+        self.layers.insert(dst, lay)
+        self.rebuild_layer_table()
+        self.tbl.selectRow(dst)
+        self.on_items_changed()
+
     def move_layer(self, d):
         r = self.tbl.currentRow()
         if r < 0 or not (0 <= r + d < len(self.layers)):
@@ -2974,6 +3172,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._cut_pending = None
 
     def refresh_transform_panel(self):
+        self.canvas.viewport().update()
         self.refresh_image_panel()
         sel = self.selected_items()
         self.grp_obj.setEnabled(bool(sel))
@@ -3035,10 +3234,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def scale_percent(self):
         sel = self.selected_items()
-        if not sel:
-            return
+        for sp in (self.sp_sx, self.sp_sy):
+            sp.interpretText()
         kx = self.sp_sx.value() / 100.0
         ky = kx if self.chk_lock.isChecked() else self.sp_sy.value() / 100.0
+        if not sel or (abs(kx - 1) < 1e-9 and abs(ky - 1) < 1e-9):
+            return
         self.scale_items(sel, kx, ky)
         self.sp_sx.setValue(100)
         self.sp_sy.setValue(100)

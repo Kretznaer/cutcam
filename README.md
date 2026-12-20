@@ -89,7 +89,7 @@ Los archivos de prueba están en `ejemplos/`.
 - Clic en un color: asigna esa capa a los trazos seleccionados. También es el color con el que se dibuja.
 - Las capas que están en uso muestran su número.
 - Doble clic o clic derecho: parámetros de la capa (velocidad, potencia, pasadas, activa).
-- En la tabla de capas, doble clic en el color abre esos parámetros. **Seleccionar trazos** marca en el lienzo todos los trazos de la capa elegida.
+- En la tabla de capas, **arrastra la celda del color** hacia arriba o abajo para cambiar el orden de ejecución. Doble clic en el color abre los parámetros. **Seleccionar trazos** marca en el lienzo todos los trazos de la capa elegida.
 - **Los parámetros de cada color se guardan solos**, apenas los cambias, en la tabla o en el diálogo de la capa. Quedan como predeterminados para siempre: al cerrar y abrir LaserPy, o al asignar ese color a otro trazo, ya vienen puestos.
 - Los ajustes de grabado de imagen también se recuerdan: una imagen nueva toma los últimos que usaste.
 
@@ -107,7 +107,14 @@ Cada tramo queda como un objeto propio, así que puedes asignarle otra capa, bor
 En el panel *Objeto seleccionado*:
 - **Mantener proporción activado:** al cambiar el ancho o el alto, el otro se ajusta solo.
 - **Mantener proporción desactivado:** el ancho y el alto se cambian por separado (deformar).
-- **Escala X / Escala Y:** porcentajes separados para cada eje. Con *Mantener proporción* activado, la Y sigue a la X. Se aplican con **Aplicar escala**.
+- **Escala X / Escala Y:** porcentajes separados para cada eje. Escribes el valor y pulsas **Enter** para aplicarlo. Con *Mantener proporción* activado, la Y sigue a la X.
+- **Con el ratón:** la selección muestra 8 tiradores.
+  - Las **esquinas** escalan ancho y alto.
+  - Los **laterales** escalan un solo eje.
+  - El lado o la esquina opuesta queda fijo.
+  - Si *Mantener proporción* está activado, las esquinas conservan la proporción. Mantén **Shift** para invertir ese comportamiento mientras arrastras.
+  - Abajo se ve el tamaño en mm mientras arrastras.
+  - Funciona con trazos, grupos, selecciones múltiples e imágenes.
 - Todo funciona también con varios objetos seleccionados a la vez: se escalan, mueven y rotan como un conjunto.
 
 Funciona igual con vectores e imágenes.
