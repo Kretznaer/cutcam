@@ -36,7 +36,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -565,10 +565,10 @@ def estimate_time(job, rapid, offset=(0, 0)):
 def _vector_gcode(op, smax, ox, oy):
     lay = op.layer
     S = int(round(max(0.0, min(100.0, lay.power)) / 100.0 * smax))
-    g = [f"; Capa {lay.color}  vel={lay.speed} mm/min  pot={lay.power:g}%  pasadas={lay.passes}"]
+    g = [f"; Layer {lay.color.lstrip('#')} @ {lay.speed} mm/min, {lay.power:g}% power, {lay.passes} pass"]
     for n in range(lay.passes):
         if lay.passes > 1:
-            g.append(f"; pasada {n + 1}/{lay.passes}")
+            g.append(f"; Pass {n + 1} of {lay.passes}")
         for p in op.polys:
             g.append(f"G0 X{p[0, 0] + ox:.3f} Y{p[0, 1] + oy:.3f}")
             g.append(f"G1 X{p[1, 0] + ox:.3f} Y{p[1, 1] + oy:.3f} S{S} F{lay.speed}")
@@ -580,8 +580,8 @@ def _raster_gcode(op, smax, ox, oy):
     s = op.s
     H, W = op.grid.shape
     S = np.rint(np.clip(op.grid, 0, 100) / 100.0 * smax).astype(int)
-    g = [f"; Imagen {W}x{H} px  {op.w:.1f}x{op.h:.1f} mm  modo={s.mode}  vel={s.speed}  "
-         f"pot={s.pmax:g}%  intervalo={s.interval} mm"]
+    g = [f"; Image {W}x{H} px, {op.w:.1f}x{op.h:.1f} mm, mode {s.mode} @ {s.speed} mm/min, "
+         f"{s.pmax:g}% power, interval {s.interval} mm"]
     x0 = op.x0 + ox
     for n in range(s.passes):
         direction = 1
@@ -609,14 +609,28 @@ def _raster_gcode(op, smax, ox, oy):
     return g
 
 
+def _num(v):
+    return f"{v:.2f}".rstrip("0").rstrip(".") if abs(v) >= 0.005 else "0"
+
+
 def generate_gcode(job, smax, offset=(0.0, 0.0), home=(0.0, 0.0)):
-    """G-code para GRBL en modo láser ($32=1) con M4 (potencia dinámica)."""
+    """G-code para GRBL en modo láser ($32=1) con M4 (potencia dinámica).
+
+    La cabecera sigue el formato de LightBurn. La línea '; Bounds:' es la que lee el
+    firmware de la Creality Falcon al trabajar desde la tarjeta: con ella el primer
+    pulso del botón hace el encuadre y el segundo inicia el trabajo.
+    Los comentarios van siempre en su propia línea (nunca al final de un comando)."""
     ox, oy = offset
-    g = [f"; {APP_NAME} - G-code para GRBL (modo laser $32=1)",
-         "G21 ; milimetros", "G90 ; coordenadas absolutas", "M5", "M4 S0"]
+    mn, mx = job_bounds(job)
+    g = [f"; {APP_NAME} {APP_VERSION}",
+         "; GRBL device profile, absolute coords",
+         f"; Bounds: X{_num(mn[0] + ox)} Y{_num(mn[1] + oy)} to X{_num(mx[0] + ox)} Y{_num(mx[1] + oy)}",
+         "G00 G17 G40 G21 G54",
+         "G90",
+         "M4"]
     for op in job:
         g += _vector_gcode(op, smax, ox, oy) if op.kind == "vector" else _raster_gcode(op, smax, ox, oy)
-    g += ["M5 S0", f"G0 X{home[0]:.3f} Y{home[1]:.3f}", "; fin"]
+    g += ["M5", f"G0 X{_num(home[0])} Y{_num(home[1])}", "M2"]
     return g
 
 
@@ -3077,18 +3091,30 @@ class MainWindow(QtWidgets.QMainWindow):
         return job, mn, mx, offset, home
 
     def export_gcode(self):
-        prep = self.prepare_job(for_machine=False)
-        if not prep:
+        """Exporta para la tarjeta SD/TF: siempre en coordenadas absolutas de la cama,
+        con la cabecera '; Bounds:' para que la Falcon haga el encuadre con el primer pulso."""
+        job = build_job(self.all_items(), self.layers)
+        if not job:
+            QtWidgets.QMessageBox.information(self, APP_NAME,
+                                              "No hay nada que exportar (¿capas desactivadas?).")
             return
-        job, mn, mx, offset, home = prep
+        mn, mx = job_bounds(job)
+        if mn[0] < -0.01 or mn[1] < -0.01 or mx[0] > self.cfg.bed_w + 0.01 or \
+           mx[1] > self.cfg.bed_h + 0.01:
+            r = QtWidgets.QMessageBox.warning(
+                self, APP_NAME, "Parte del diseño está fuera de la cama. ¿Exportar de todas formas?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+            if r != QtWidgets.QMessageBox.Yes:
+                return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Guardar G-code", "trabajo.gcode",
                                                         "G-code (*.gcode *.nc *.gc)")
         if not path:
             return
-        lines = generate_gcode(job, self.cfg.smax, offset, home)
+        lines = generate_gcode(job, self.cfg.smax, (0.0, 0.0), (0.0, 0.0))
         with open(path, "w", encoding="ascii", errors="ignore") as f:
             f.write("\n".join(lines) + "\n")
-        self.log(f"G-code guardado: {path} ({len(lines)} líneas)")
+        self.log(f"G-code guardado: {path} ({len(lines)} líneas). Coordenadas absolutas: el "
+                 "trabajo queda en la cama en la misma posición que ves en pantalla.")
 
     # ───────────────────────── máquina ─────────────────────────
     def refresh_ports(self):

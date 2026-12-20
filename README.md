@@ -153,6 +153,18 @@ Al seleccionar una imagen aparece el panel **Grabado de imagen**. En el lienzo l
 - Deja libres unos milímetros a la izquierda y a la derecha (el overscan).
 - Valores de partida en madera: 3000 mm/min al 40–60 %. Ajústalos con una prueba.
 
+## Trabajar desde la tarjeta SD/TF (sin cable)
+
+**Exportar G-code** guarda el archivo listo para la tarjeta de la Falcon:
+- Usa **coordenadas absolutas**: el trabajo queda en la cama en la misma posición que en pantalla. Es lo que exige Creality para trabajar desde la tarjeta.
+- Escribe al inicio la línea `; Bounds: X… Y… to X… Y…`, en el mismo formato que LightBurn. Con ella la Falcon hace el **encuadre con el primer pulso** del botón y **corta con el segundo**.
+- Los comentarios van siempre en su propia línea, como los escribe LightBurn.
+
+Pasos:
+1. Copia el `.gcode` a la raíz de la tarjeta. La máquina lee el más reciente, así que es mejor dejar solo uno.
+2. Enciende la máquina con el cabezal en el origen (esquina inferior izquierda).
+3. Primer pulso: encuadre. Segundo pulso: corte.
+
 ## Cómo corta
 
 - Primero las figuras interiores y después el contorno exterior, para que la pieza no se suelte antes de tiempo.
