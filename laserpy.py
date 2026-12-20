@@ -36,7 +36,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -52,6 +52,15 @@ def _normalize(layers):
     allp = np.vstack(pts)
     mn = allp.min(axis=0)
     return {c: [p - mn for p in polys] for c, polys in layers.items()}
+
+
+def _normalize_shapes(shapes):
+    """Lista de formas [(color, [polilíneas])] con su esquina inferior izquierda en (0,0)."""
+    pts = [p for _, polys in shapes for p in polys]
+    if not pts:
+        raise ValueError("El archivo no contiene trazos vectoriales compatibles.")
+    mn = np.vstack(pts).min(axis=0)
+    return [(c, [p - mn for p in polys]) for c, polys in shapes]
 
 
 def _clean(poly):
@@ -75,7 +84,7 @@ def _svg_color(c):
 def load_svg(path):
     from svgelements import (SVG, Shape, Path, Move, Line, Close)
     svg = SVG.parse(path, reify=True, ppi=96)
-    layers = {}
+    shapes = []
     for el in svg.elements():
         if not isinstance(el, Shape):
             continue
@@ -110,13 +119,16 @@ def load_svg(path):
                 cur.extend(map(tuple, pts))
         if len(cur) > 1:
             polys.append(cur)
+        sp = []
         for poly in polys:
             a = np.array(poly, dtype=float) * PX_TO_MM
             a[:, 1] *= -1  # SVG tiene Y hacia abajo; la máquina hacia arriba
             a = _clean(a)
             if len(a) > 1:
-                layers.setdefault(color, []).append(a)
-    return _normalize(layers)
+                sp.append(a)
+        if sp:
+            shapes.append((color, sp))     # cada elemento del SVG = un objeto
+    return _normalize_shapes(shapes)
 
 
 def load_dxf(path):
@@ -158,7 +170,7 @@ def load_dxf(path):
             else:
                 yield e
 
-    layers = {}
+    shapes = []
     for e in walk(doc.modelspace()):
         if e.dxftype() not in supported or not layer_ok(e.dxf.layer):
             continue
@@ -167,12 +179,15 @@ def load_dxf(path):
         except Exception:
             continue
         col = color_of(e)
+        sp = []
         for sub in p.sub_paths():
             pts = [(v.x, v.y) for v in sub.flattening(0.05)]
             a = _clean(np.array(pts, dtype=float) * factor)
             if len(a) > 1:
-                layers.setdefault(col, []).append(a)
-    return _normalize(layers)
+                sp.append(a)
+        if sp:
+            shapes.append((col, sp))       # cada entidad del DXF = un objeto
+    return _normalize_shapes(shapes)
 
 
 def _open_pdf(path):
@@ -202,7 +217,8 @@ def load_pdf(path, page_index=0):
     doc = _open_pdf(path)
     page = doc[page_index]
     PT = 25.4 / 72.0  # puntos → mm
-    layers = {}
+    shapes = []
+    dp = []           # polilíneas del dibujo actual
 
     def rgb(c):
         return "#%02x%02x%02x" % tuple(int(round(max(0, min(1, v)) * 255)) for v in c[:3])
@@ -215,7 +231,7 @@ def load_pdf(path, page_index=0):
             a[:, 1] *= -1
             a = _clean(a)
             if len(a) > 1:
-                layers.setdefault(color, []).append(a)
+                dp.append(a)
 
     for d in page.get_drawings():
         stroke, fill = d.get("color"), d.get("fill")
@@ -226,6 +242,7 @@ def load_pdf(path, page_index=0):
         color = rgb(stroke if stroke is not None else fill)
         closed = bool(d.get("closePath")) or fill is not None
         cur = []
+        dp.clear()
         for it in d["items"]:
             op = it[0]
             if op == "re":
@@ -258,7 +275,9 @@ def load_pdf(path, page_index=0):
                       3 * (1 - t) * t ** 2 * p2 + t ** 3 * p3
                 cur.extend(map(tuple, pts))
         flush(cur, closed, color)
-    return _normalize(layers)
+        if dp:
+            shapes.append((color, list(dp)))   # cada trazo del PDF = un objeto
+    return _normalize_shapes(shapes)
 
 
 def load_file(path, page_index=0):
@@ -860,25 +879,37 @@ class GrblLink(QtCore.QThread):
 #  LIENZO
 # ════════════════════════════════════════════════════════════════════════
 class DesignItem(QtWidgets.QGraphicsItem):
-    """Un diseño vectorial. Coordenadas locales en mm con Y hacia arriba."""
-    dark = False   # modo oscuro: los trazos negros se dibujan claros (solo en pantalla)
+    """Objeto vectorial: una o varias formas [(color, [polilíneas])].
+    Coordenadas locales en mm con Y hacia arriba."""
+    dark = False        # modo oscuro: los trazos negros se dibujan claros (solo en pantalla)
+    pick_width = 1.0    # ancho (mm) de la zona sensible al clic; lo ajusta el lienzo según el zoom
 
-    def __init__(self, name, layers):
+    def __init__(self, name, shapes):
         super().__init__()
         self.name = name
         self.hidden_colors = set()
         self.on_change = None
-        self.set_layers(layers)
+        if isinstance(shapes, dict):                       # compatibilidad: {color: [polys]}
+            shapes = [(c, list(p)) for c, p in shapes.items()]
+        self.set_shapes(shapes)
         self.setFlags(QtWidgets.QGraphicsItem.ItemIsMovable |
                       QtWidgets.QGraphicsItem.ItemIsSelectable |
                       QtWidgets.QGraphicsItem.ItemSendsGeometryChanges)
 
-    def set_layers(self, layers):
+    # ── datos ──
+    @property
+    def layers(self):
+        d = {}
+        for c, polys in self.shapes:
+            d.setdefault(c, []).extend(polys)
+        return d
+
+    def set_shapes(self, shapes):
         self.prepareGeometryChange()
-        self.layers = layers
+        self.shapes = [(c, list(p)) for c, p in shapes if p]
         self.paths = {}
         rect = QtCore.QRectF()
-        for color, polys in layers.items():
+        for color, polys in self.layers.items():
             pp = QtGui.QPainterPath()
             for poly in polys:
                 pp.moveTo(poly[0, 0], poly[0, 1])
@@ -887,20 +918,51 @@ class DesignItem(QtWidgets.QGraphicsItem):
             self.paths[color] = pp
             rect = rect.united(pp.boundingRect())
         self.rect = rect
+        self._shape_cache = None
         self.setTransformOriginPoint(rect.center())
         self.update()
 
+    def set_layers(self, layers):          # compatibilidad
+        self.set_shapes([(c, p) for c, p in layers.items()])
+
+    def recolor(self, color):
+        self.set_shapes([(color, polys) for _, polys in self.shapes])
+        self.hidden_colors.clear()
+
+    def scene_shapes(self):
+        """Formas en coordenadas de la cama (con la transformación aplicada)."""
+        T = self.sceneTransform()
+        return [(c, [transform_poly(T, p) for p in polys]) for c, polys in self.shapes]
+
+    def n_polys(self):
+        return sum(len(p) for _, p in self.shapes)
+
+    # ── geometría ──
     def boundingRect(self):
         return self.rect.adjusted(-1, -1, 1, 1)
 
     def scene_rect(self):
         return self.mapRectToScene(self.rect)
 
+    def shape(self):
+        """Zona de clic = el propio trazo (no el rectángulo), para poder elegir trazos sueltos."""
+        t = self.transform()
+        k = max(abs(t.m11()), abs(t.m22()), 1e-6)
+        w = DesignItem.pick_width / k
+        if self._shape_cache is None or abs(self._shape_cache[0] - w) > 1e-6:
+            full = QtGui.QPainterPath()
+            for pp in self.paths.values():
+                full.addPath(pp)
+            st = QtGui.QPainterPathStroker()
+            st.setWidth(w)
+            self._shape_cache = (w, st.createStroke(full))
+        return self._shape_cache[1]
+
     def rotate90(self):
         """Gira 90° antihorario conservando la esquina inferior izquierda en la cama."""
         r0 = self.scene_rect()
-        rot = {c: [np.column_stack([-p[:, 1], p[:, 0]]) for p in ps] for c, ps in self.layers.items()}
-        self.set_layers(_normalize(rot))
+        rot = [(c, [np.column_stack([-p[:, 1], p[:, 0]]) for p in ps]) for c, ps in self.shapes]
+        self.set_shapes(_normalize_shapes(rot))
         t = self.transform()
         self.setTransform(QtGui.QTransform.fromScale(t.m22(), t.m11()))
         r1 = self.scene_rect()
@@ -908,28 +970,32 @@ class DesignItem(QtWidgets.QGraphicsItem):
         if self.on_change:
             self.on_change()
 
+    # ── dibujo ──
     def paint(self, painter, option, widget=None):
+        sel = self.isSelected()
         for color, pp in self.paths.items():
             qc = QtGui.QColor(color)
             if DesignItem.dark and qc.lightness() < 70:
                 qc = QtGui.QColor("#e8e8e8")
             pen = QtGui.QPen(qc)
             pen.setCosmetic(True)
-            pen.setWidthF(1.3)
+            pen.setWidthF(2.2 if sel else 1.3)
             if color in self.hidden_colors:
                 pen.setStyle(Qt.DotLine)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawPath(pp)
-        if self.isSelected():
-            pen = QtGui.QPen(QtGui.QColor("#1e88e5"))
-            pen.setCosmetic(True)
-            pen.setStyle(Qt.DashLine)
-            painter.setPen(pen)
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRect(self.rect)
+            if sel:   # trazo seleccionado: línea discontinua encima
+                hp = QtGui.QPen(QtGui.QColor("#ffffff" if DesignItem.dark else "#1e88e5"))
+                hp.setCosmetic(True)
+                hp.setWidthF(1.0)
+                hp.setStyle(Qt.DashLine)
+                painter.setPen(hp)
+                painter.drawPath(pp)
 
     def itemChange(self, change, value):
+        if change == QtWidgets.QGraphicsItem.ItemTransformHasChanged:
+            self._shape_cache = None
         if change in (QtWidgets.QGraphicsItem.ItemPositionHasChanged,
                       QtWidgets.QGraphicsItem.ItemScaleHasChanged,
                       QtWidgets.QGraphicsItem.ItemRotationHasChanged,
@@ -937,6 +1003,91 @@ class DesignItem(QtWidgets.QGraphicsItem):
             if self.on_change:
                 self.on_change()
         return super().itemChange(change, value)
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  CORTE DE TRAZOS (tijeras / cuchilla)
+# ════════════════════════════════════════════════════════════════════════
+def _is_closed(p):
+    return len(p) > 2 and np.hypot(*(p[0] - p[-1])) < 0.02
+
+
+def _point_at(poly, s):
+    i = int(min(max(math.floor(s), 0), len(poly) - 2))
+    t = s - i
+    return poly[i] + (poly[i + 1] - poly[i]) * t
+
+
+def _sub(poly, s0, s1):
+    """Tramo de la polilínea entre los parámetros s0 < s1 (s = índice de segmento + t)."""
+    pts = [_point_at(poly, s0)]
+    k0 = math.floor(s0) + 1
+    k1 = math.ceil(s1) - 1
+    for k in range(k0, k1 + 1):
+        if s0 + 1e-9 < k < s1 - 1e-9:
+            pts.append(poly[k])
+    pts.append(_point_at(poly, s1))
+    return np.array(pts, dtype=float)
+
+
+def split_poly(poly, params):
+    """Corta una polilínea en los parámetros dados. Devuelve la lista de tramos."""
+    n = len(poly)
+    end = n - 1.0
+    ps = sorted(set(round(min(max(p, 0.0), end), 9) for p in params))
+    closed = _is_closed(poly)
+    pieces = []
+    if not closed:
+        cuts = [0.0] + [p for p in ps if 1e-6 < p < end - 1e-6] + [end]
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            if b - a > 1e-6:
+                pieces.append(_sub(poly, a, b))
+    else:
+        ps = [p % end for p in ps]
+        ps = sorted(set(round(p, 9) for p in ps))
+        if not ps:
+            return [poly]
+        for a, b in zip(ps[:-1], ps[1:]):
+            if b - a > 1e-6:
+                pieces.append(_sub(poly, a, b))
+        # tramo que da la vuelta: del último corte al final + del inicio al primer corte
+        last, first = ps[-1], ps[0]
+        wrap = []
+        if end - last > 1e-6:
+            wrap.append(_sub(poly, last, end))
+        if first > 1e-6:
+            wrap.append(_sub(poly, 0.0, first)[1:] if wrap else _sub(poly, 0.0, first))
+        if wrap:
+            pieces.append(np.vstack(wrap))
+    return [_clean(p) for p in pieces if len(_clean(p)) > 1]
+
+
+def nearest_on_poly(poly, pt):
+    """(distancia, parámetro s) del punto de la polilínea más cercano a pt."""
+    a, b = poly[:-1], poly[1:]
+    d = b - a
+    L2 = (d ** 2).sum(axis=1)
+    t = np.clip(((pt - a) * d).sum(axis=1) / np.where(L2 > 0, L2, 1), 0, 1)
+    proj = a + d * t[:, None]
+    dist = np.hypot(*(proj - pt).T)
+    i = int(dist.argmin())
+    return float(dist[i]), i + float(t[i])
+
+
+def segment_hits(poly, p0, p1):
+    """Parámetros s donde la polilínea cruza el segmento p0-p1."""
+    a, b = poly[:-1], poly[1:]
+    r = b - a
+    q = np.asarray(p1, float) - np.asarray(p0, float)
+    den = r[:, 0] * q[1] - r[:, 1] * q[0]
+    ok = np.abs(den) > 1e-12
+    w = np.asarray(p0, float) - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = (w[:, 0] * q[1] - w[:, 1] * q[0]) / den
+        u = (w[:, 0] * r[:, 1] - w[:, 1] * r[:, 0]) / den
+    m = ok & (t >= 0) & (t <= 1) & (u >= 0) & (u <= 1)
+    idx = np.flatnonzero(m)
+    return [float(i + t[i]) for i in idx]
 
 
 class ImageItem(QtWidgets.QGraphicsItem):
@@ -1038,6 +1189,8 @@ class Canvas(QtWidgets.QGraphicsView):
     sig_shape = pyqtSignal(str, list)          # tipo, [np.array]
     sig_text = pyqtSignal(float, float)        # punto donde insertar texto
     sig_tool_done = pyqtSignal()
+    sig_cut_point = pyqtSignal(float, float, float)          # x, y, tolerancia (mm)
+    sig_cut_line = pyqtSignal(float, float, float, float)    # cuchilla
 
     DRAG_TOOLS = ("line", "rect", "ellipse", "polygon")
 
@@ -1126,7 +1279,15 @@ class Canvas(QtWidgets.QGraphicsView):
         f = 1.2 if e.angleDelta().y() > 0 else 1 / 1.2
         self.scale(f, f)
 
+    def _px_to_mm(self, px):
+        return px / max(abs(self.transform().m11()), 1e-6)
+
     def mousePressEvent(self, e):
+        DesignItem.pick_width = self._px_to_mm(10)
+        if self.tool == "cut" and e.button() == Qt.LeftButton:
+            self._start = self._scene_pt(e)
+            self._press_px = e.pos()
+            return
         if e.button() == Qt.MiddleButton:
             self._pan = e.pos()
             self.viewport().setCursor(Qt.ClosedHandCursor)
@@ -1171,12 +1332,26 @@ class Canvas(QtWidgets.QGraphicsView):
         if self.tool == "polyline" and self._pts:
             self._show_temp([np.array(self._pts + [(x, y)], dtype=float)])
             return
+        if self.tool == "cut" and self._start is not None:
+            if (e.pos() - self._press_px).manhattanLength() > 5:
+                self._show_temp([np.array([self._start, (x, y)], dtype=float)])
+            return
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MiddleButton:
             self._pan = None
             self.viewport().setCursor(Qt.ArrowCursor if self.tool == "select" else Qt.CrossCursor)
+            return
+        if self.tool == "cut" and self._start is not None and e.button() == Qt.LeftButton:
+            x, y = self._scene_pt(e)
+            x0, y0 = self._start
+            dragged = (e.pos() - self._press_px).manhattanLength() > 5
+            self.cancel_drawing()
+            if dragged:
+                self.sig_cut_line.emit(x0, y0, x, y)
+            else:
+                self.sig_cut_point.emit(x0, y0, self._px_to_mm(8))
             return
         if self.tool in self.DRAG_TOOLS and self._start is not None and e.button() == Qt.LeftButton:
             x, y = self._constrain(*self._scene_pt(e), e.modifiers())
@@ -1523,6 +1698,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._updating = False
         self._est_timer = QtCore.QTimer(self, singleShot=True, interval=300)
         self._est_timer.timeout.connect(self.update_estimate)
+        self._panel_timer = QtCore.QTimer(self, singleShot=True, interval=40)
+        self._panel_timer.timeout.connect(self.refresh_transform_panel)
         self.speed_unit = self.cfg.speed_unit if self.cfg.speed_unit in ("mm/min", "mm/s") else "mm/min"
         self.current_color = "#000000"
 
@@ -1535,7 +1712,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.sig_shape.connect(self.create_shape)
         self.canvas.sig_text.connect(self.insert_text)
         self.canvas.sig_tool_done.connect(lambda: self.set_tool("select"))
-        self.scene.selectionChanged.connect(self.refresh_transform_panel)
+        self.scene.selectionChanged.connect(lambda: self._panel_timer.start())
         self.head_item = None
         self.bed_items = []
         self.draw_bed()
@@ -1560,40 +1737,66 @@ class MainWindow(QtWidgets.QMainWindow):
         self.apply_theme(self.cfg.dark)
 
         QtWidgets.QShortcut(QtGui.QKeySequence.Delete, self, self.delete_selected)
+        QtWidgets.QShortcut(QtGui.QKeySequence.SelectAll, self, self.select_all)
+        self.canvas.sig_cut_point.connect(self.cut_at_point)
+        self.canvas.sig_cut_line.connect(self.cut_along_line)
         QtCore.QTimer.singleShot(0, self.fit_view)
 
     # ───────────────────────── interfaz ─────────────────────────
     def _build_toolbar(self):
+        """Menú completo arriba + barra con las acciones más usadas."""
+        st = self.style()
+        mb = self.menuBar()
         tb = self.addToolBar("Principal")
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        st = self.style()
-        def act(text, slot, icon=None, shortcut=None):
+
+        def act(menu, text, slot, icon=None, shortcut=None, bar=False, checkable=False):
             a = QtWidgets.QAction(text, self)
             if icon is not None:
                 a.setIcon(st.standardIcon(icon))
             if shortcut:
                 a.setShortcut(shortcut)
+            a.setCheckable(checkable)
             a.triggered.connect(slot)
-            tb.addAction(a)
+            menu.addAction(a)
+            if bar:
+                tb.addAction(a)
             return a
-        act("Abrir", self.open_dialog, QtWidgets.QStyle.SP_DialogOpenButton, "Ctrl+O")
-        act("Exportar G-code", self.export_gcode, QtWidgets.QStyle.SP_DialogSaveButton, "Ctrl+E")
+
+        m = mb.addMenu("&Archivo")
+        act(m, "Abrir…", self.open_dialog, QtWidgets.QStyle.SP_DialogOpenButton, "Ctrl+O", True)
+        act(m, "Exportar G-code…", self.export_gcode, QtWidgets.QStyle.SP_DialogSaveButton, "Ctrl+E", True)
+        m.addSeparator()
+        act(m, "Salir", self.close, None, "Ctrl+Q")
         tb.addSeparator()
-        act("Duplicar", self.duplicate_selected, None, "Ctrl+D")
-        act("Eliminar", self.delete_selected, QtWidgets.QStyle.SP_TrashIcon)
-        act("Centrar en cama", self.center_selected)
+
+        m = mb.addMenu("&Editar")
+        act(m, "Seleccionar todo", self.select_all, None, None)
+        act(m, "Duplicar", self.duplicate_selected, None, "Ctrl+D", True)
+        act(m, "Eliminar", self.delete_selected, QtWidgets.QStyle.SP_TrashIcon, None, True)
+        m.addSeparator()
+        act(m, "Agrupar", self.group_selected, None, "Ctrl+G", True)
+        act(m, "Desagrupar", self.ungroup_selected, None, "Ctrl+Shift+G", True)
+        m.addSeparator()
+        act(m, "Rotar 90°", self.rotate_selected, None, "Ctrl+R")
+        act(m, "Centrar en la cama", self.center_selected, None, None)
         tb.addSeparator()
-        self.act_preview = act("Vista previa", self.toggle_preview)
-        self.act_preview.setCheckable(True)
-        act("Ajustar vista", self.fit_view)
+
+        m = mb.addMenu("&Ver")
+        self.act_preview = act(m, "Vista previa del recorrido", self.toggle_preview, None, "Ctrl+P",
+                               True, True)
+        act(m, "Ajustar vista", self.fit_view, None, "Ctrl+0", True)
+        m.addSeparator()
+        self.act_dark = act(m, "Modo oscuro", lambda on: self.apply_theme(on, save=True), None, None,
+                            False, True)
         tb.addSeparator()
-        act("Calibración", self.open_calibration)
-        act("Configuración", self.open_settings)
-        act("Actualizar", self.check_updates)
-        tb.addSeparator()
-        self.act_dark = act("Modo oscuro", lambda on: self.apply_theme(on, save=True))
-        self.act_dark.setCheckable(True)
+
+        m = mb.addMenu("&Herramientas")
+        act(m, "Calibración…", self.open_calibration, None, None, True)
+        act(m, "Configuración de la máquina…", self.open_settings, None, None)
+        m.addSeparator()
+        act(m, "Buscar actualizaciones", self.check_updates, None, None)
 
     def _build_side_panel(self):
         dock = QtWidgets.QDockWidget("Panel", self)
@@ -1624,19 +1827,32 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addWidget(QtWidgets.QLabel("Y:"), 0, 2); f.addWidget(self.sp_y, 0, 3)
         f.addWidget(QtWidgets.QLabel("Ancho:"), 1, 0); f.addWidget(self.sp_w, 1, 1)
         f.addWidget(QtWidgets.QLabel("Alto:"), 1, 2); f.addWidget(self.sp_h, 1, 3)
-        f.addWidget(self.chk_lock, 2, 0, 1, 2)
-        self.sp_pct = QtWidgets.QDoubleSpinBox(minimum=1, maximum=10000, value=100, decimals=1,
-                                               suffix=" %")
-        self.sp_pct.setToolTip("Escalar todo el objeto por un porcentaje (siempre proporcional)")
-        b_pct = QtWidgets.QPushButton("Escalar %")
+        self.sp_sx = QtWidgets.QDoubleSpinBox(minimum=0.1, maximum=10000, value=100, decimals=1,
+                                              suffix=" %")
+        self.sp_sy = QtWidgets.QDoubleSpinBox(minimum=0.1, maximum=10000, value=100, decimals=1,
+                                              suffix=" %")
+        self.sp_sx.setToolTip("Escala en X (horizontal)")
+        self.sp_sy.setToolTip("Escala en Y (vertical)")
+        f.addWidget(QtWidgets.QLabel("Escala X:"), 2, 0); f.addWidget(self.sp_sx, 2, 1)
+        f.addWidget(QtWidgets.QLabel("Escala Y:"), 2, 2); f.addWidget(self.sp_sy, 2, 3)
+        f.addWidget(self.chk_lock, 3, 0, 1, 2)
+        b_pct = QtWidgets.QPushButton("Aplicar escala")
         b_pct.clicked.connect(self.scale_percent)
-        f.addWidget(self.sp_pct, 2, 2)
-        f.addWidget(b_pct, 2, 3)
+        f.addWidget(b_pct, 3, 2, 1, 2)
+
+        def lock_changed(on):
+            self.sp_sy.setEnabled(not on)
+            if on:
+                self.sp_sy.setValue(self.sp_sx.value())
+        self.chk_lock.toggled.connect(lock_changed)
+        self.sp_sx.valueChanged.connect(
+            lambda v: self.sp_sy.setValue(v) if self.chk_lock.isChecked() else None)
+        lock_changed(self.chk_lock.isChecked())
         b_rot = QtWidgets.QPushButton("Rotar 90°")
         b_rot.clicked.connect(self.rotate_selected)
-        f.addWidget(b_rot, 3, 0, 1, 2)
+        f.addWidget(b_rot, 4, 0, 1, 2)
         self.lbl_obj = QtWidgets.QLabel("—")
-        f.addWidget(self.lbl_obj, 3, 2, 1, 2)
+        f.addWidget(self.lbl_obj, 4, 2, 1, 2)
         for sp in (self.sp_x, self.sp_y, self.sp_w, self.sp_h):
             sp.editingFinished.connect(self.apply_transform_panel)
         g.setEnabled(False)
@@ -1660,7 +1876,13 @@ class MainWindow(QtWidgets.QMainWindow):
         bd = QtWidgets.QPushButton("▼ Bajar")
         bu.clicked.connect(lambda: self.move_layer(-1))
         bd.clicked.connect(lambda: self.move_layer(1))
-        h.addWidget(bu); h.addWidget(bd)
+        bs = QtWidgets.QPushButton("Seleccionar trazos")
+        bs.setToolTip("Selecciona en el lienzo todos los trazos de la capa marcada")
+        bs.clicked.connect(lambda: self.tbl.currentRow() >= 0 and
+                           self.select_layer(self.layers[self.tbl.currentRow()].color))
+        h.addWidget(bu); h.addWidget(bd); h.addWidget(bs)
+        self.tbl.cellDoubleClicked.connect(
+            lambda r, c: c == 0 and self.edit_layer(self.layers[r].color))
         v2.addLayout(h)
         tip = QtWidgets.QLabel(
             "Las imágenes se graban antes que las capas vectoriales. "
@@ -2002,7 +2224,10 @@ class MainWindow(QtWidgets.QMainWindow):
              ("rect", "▭", "Rectángulo  (Shift = cuadrado)", "R"),
              ("ellipse", "◯", "Elipse  (Shift = círculo)", "E"),
              ("polygon", "⬡", "Polígono regular  (Shift = proporcional)", "G"),
-             ("text", "T", "Texto: clic donde va el texto", "T")]
+             ("text", "T", "Texto: clic donde va el texto", "T"),
+             ("cut", "✂", "Cortar (como las tijeras de Illustrator): clic sobre un trazo para "
+                         "cortarlo en ese punto (un trazo cerrado necesita dos clics). "
+                         "Arrastra una línea para cortar todos los trazos que cruce.", "C")]
 
     def _build_tool_palette(self):
         tb = QtWidgets.QToolBar("Herramientas", self)
@@ -2039,35 +2264,121 @@ class MainWindow(QtWidgets.QMainWindow):
         self.addToolBar(Qt.LeftToolBarArea, tb)
 
     def set_tool(self, key):
+        self._clear_cut_marker()
         self.canvas.set_tool(key)
         self.tool_actions[key].setChecked(True)
         self.canvas.setFocus()
 
-    PALETTE = ["#000000", "#ff0000", "#0000ff", "#00a000", "#ff8000", "#a000ff",
-               "#00a0a0", "#ff00ff", "#808000", "#804000", "#808080", "#ff6699"]
+    PALETTE = ["#000000", "#0000ff", "#ff0000", "#00a000", "#a0a000", "#ff8000",
+               "#00a0a0", "#ff00ff", "#a0a0a0", "#0080ff", "#a000ff", "#804000",
+               "#ff6699", "#008060", "#606000", "#8080ff", "#ff8080", "#80c000",
+               "#c08000", "#606060"]
 
     def _build_color_palette(self):
         tb = QtWidgets.QToolBar("Colores", self)
         tb.setMovable(False)
         tb.addWidget(QtWidgets.QLabel("  Color / capa: "))
         self.color_buttons = {}
-        for c in self.PALETTE:
+        for i, c in enumerate(self.PALETTE):
             b = QtWidgets.QToolButton()
-            b.setFixedSize(26, 22)
-            b.setToolTip(f"{c}\nClic: color para dibujar y aplicar a lo seleccionado")
+            b.setFixedSize(30, 24)
+            b.setText(f"{i:02d}")
+            b.setToolTip(f"Capa {i:02d}  {c}\n"
+                         "Clic: asigna esta capa a los trazos seleccionados (y es el color de dibujo)\n"
+                         "Doble clic o clic derecho: parámetros de la capa")
             b.clicked.connect(lambda _, col=c: self.pick_color(col))
+            b.setContextMenuPolicy(Qt.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda _, col=c, btn=b: self.palette_menu(col, btn))
+            b.installEventFilter(self)
             tb.addWidget(b)
             self.color_buttons[c] = b
         self.addToolBar(Qt.BottomToolBarArea, tb)
+        self._update_color_buttons()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.MouseButtonDblClick and hasattr(self, "color_buttons"):
+            for c, b in self.color_buttons.items():
+                if b is obj:
+                    self.edit_layer(c)
+                    return True
+        return super().eventFilter(obj, ev)
+
+    def palette_menu(self, color, btn):
+        m = QtWidgets.QMenu(self)
+        m.addAction("Parámetros de la capa…", lambda: self.edit_layer(color))
+        m.addAction("Seleccionar sus trazos", lambda: self.select_layer(color))
+        m.addAction("Asignar a la selección", lambda: self.pick_color(color))
+        m.exec_(btn.mapToGlobal(QtCore.QPoint(0, 0)))
+
+    def layer_for(self, color):
+        for l in self.layers:
+            if l.color == color:
+                return l
+        store = self.__dict__.setdefault("layer_store", {})
+        return store.setdefault(color, Layer(color))
+
+    def edit_layer(self, color):
+        lay = self.layer_for(color)
+        d = QtWidgets.QDialog(self)
+        idx = self.PALETTE.index(color) if color in self.PALETTE else -1
+        d.setWindowTitle(f"Capa {idx:02d}  {color}" if idx >= 0 else f"Capa {color}")
+        f = QtWidgets.QFormLayout(d)
+        sw = QtWidgets.QLabel()
+        sw.setFixedHeight(18)
+        sw.setStyleSheet(f"background:{color}; border-radius:3px;")
+        en = QtWidgets.QCheckBox("Activa (se envía al láser)")
+        en.setChecked(lay.enabled)
+        sp = self.make_speed_spin(lay.speed)
+        pw = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100, decimals=1, value=lay.power, suffix=" %")
+        ps = QtWidgets.QSpinBox(minimum=1, maximum=50, value=lay.passes)
+        n = sum(1 for it in self.design_items() if color in it.layers)
+        f.addRow(sw)
+        f.addRow(en)
+        f.addRow("Velocidad:", sp)
+        f.addRow("Potencia:", pw)
+        f.addRow("Pasadas:", ps)
+        f.addRow(QtWidgets.QLabel(f"{n} objeto(s) usan esta capa." if n else
+                                  "Ningún trazo usa esta capa todavía (los valores se guardan)."))
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Cancel).setText("Cancelar")
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        f.addRow(bb)
+        if d.exec_():
+            lay.enabled = en.isChecked()
+            lay.speed = self.sp_from_disp(sp.value())
+            lay.power = pw.value()
+            lay.passes = ps.value()
+            for it in self.design_items():
+                if lay.enabled:
+                    it.hidden_colors.discard(color)
+                else:
+                    it.hidden_colors.add(color)
+                it.update()
+            self.rebuild_layer_table()
+            self.on_items_changed()
+
+    def _update_palette_marks(self):
         self._update_color_buttons()
 
     def _update_color_buttons(self):
         if not hasattr(self, "color_buttons"):
             return
         sel_border = "#ffffff" if getattr(self, "dark", False) else "#000000"
+        used = set(l.color for l in getattr(self, "layers", []))
+        selc = set()
+        try:
+            for it in self.selected_items():
+                if isinstance(it, DesignItem):
+                    selc.update(it.layers.keys())
+        except Exception:
+            pass
         for c, b in self.color_buttons.items():
-            on = c == self.current_color
-            b.setStyleSheet(f"background:{c}; border:{3 if on else 1}px solid "
+            on = c == self.current_color or c in selc
+            txt = "white" if QtGui.QColor(c).lightness() < 140 else "black"
+            # número visible solo en las capas que se están usando (como en LightBurn)
+            b.setStyleSheet(f"background:{c}; color:{txt if c in used else c}; font-size:9px; "
+                            f"font-weight:bold; border:{3 if on else 1}px solid "
                             f"{sel_border if on else '#888'}; border-radius:3px;")
 
     def pick_color(self, color):
@@ -2076,9 +2387,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_color_buttons()
         sel = [i for i in self.selected_items() if isinstance(i, DesignItem)]
         for it in sel:
-            polys = [p for ps in it.layers.values() for p in ps]
-            it.set_layers({color: polys})
-            it.hidden_colors.clear()
+            it.recolor(color)
+            if not self.layer_for(color).enabled:
+                it.hidden_colors.add(color)
         if sel:
             self.sync_layers()
 
@@ -2265,21 +2576,27 @@ class MainWindow(QtWidgets.QMainWindow):
                         continue
                     page -= 1
             try:
-                layers = load_file(path, page)
+                shapes = load_file(path, page)
             except Exception as e:
                 QtWidgets.QMessageBox.warning(self, "No se pudo importar",
                                               f"{os.path.basename(path)}:\n{e}")
                 continue
-            item = DesignItem(os.path.basename(path), layers)
-            item.on_change = self.on_items_changed
-            self.scene.addItem(item)
+            name = os.path.basename(path)
             # colocar en la esquina inferior izquierda con un pequeño margen
-            item.setPos(10, 10)
+            placed = [(c, [p + [10.0, 10.0] for p in polys]) for c, polys in shapes]
             self.scene.clearSelection()
-            item.setSelected(True)
-            n = sum(len(p) for p in layers.values())
-            r = item.scene_rect()
-            self.log(f"Importado {item.name}: {n} trazos, {len(layers)} colores, "
+            if len(placed) > self.MAX_SEPARATE:
+                items = [self.add_shapes_item(name, placed)]
+                self.log(f"ℹ {name} tiene {len(placed)} objetos: se importó agrupado "
+                         "(usa Desagrupar si necesitas separarlos).")
+            else:
+                items = [self.add_shapes_item(name, [sh]) for sh in placed]
+            for it in items:
+                it.setSelected(True)
+            n = sum(len(p) for _, p in shapes)
+            r = self.selection_rect(items)
+            cols = len({c for c, _ in shapes})
+            self.log(f"Importado {name}: {len(shapes)} objetos, {n} trazos, {cols} colores, "
                      f"{r.width():.1f} × {r.height():.1f} mm")
         self.sync_layers()
 
@@ -2307,13 +2624,16 @@ class MainWindow(QtWidgets.QMainWindow):
             for c in it.layers:
                 if c not in used:
                     used.append(c)
-        known = {l.color: l for l in self.layers}
+        store = self.__dict__.setdefault("layer_store", {})
+        for l in self.layers:
+            store[l.color] = l
         new = [l for l in self.layers if l.color in used]
         for c in used:
-            if c not in known:
-                new.append(Layer(c))
+            if c not in [l.color for l in new]:
+                new.append(store.setdefault(c, Layer(c)))
         self.layers = new
         self.rebuild_layer_table()
+        self._update_color_buttons()
         self.on_items_changed()
 
     def rebuild_layer_table(self):
@@ -2375,62 +2695,256 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sync_layers()
 
     def duplicate_selected(self):
-        for it in self.selected_items():
+        sel = self.selected_items()
+        if not sel:
+            return
+        dx = self.selection_rect(sel).width() + 5
+        self.scene.clearSelection()
+        for it in sel:
             if isinstance(it, ImageItem):
                 import copy
                 new = ImageItem(it.name, it.src, it.rect.width(), copy.copy(it.settings))
-                new.on_change = self.on_items_changed
                 self.scene.addItem(new)
                 new.setTransform(it.transform())
-                new.setPos(it.pos() + QtCore.QPointF(it.scene_rect().width() + 5, 0))
-                it.setSelected(False)
-                new.setSelected(True)
-                continue
-            new = DesignItem(it.name, it.layers)
+            else:
+                new = DesignItem(it.name, it.shapes)
+                new.hidden_colors = set(it.hidden_colors)
+                self.scene.addItem(new)
+                new.setTransform(it.transform())
+            new.setPos(it.pos() + QtCore.QPointF(dx, 0))
             new.on_change = self.on_items_changed
-            new.hidden_colors = set(it.hidden_colors)
-            self.scene.addItem(new)
-            new.setTransform(it.transform())
-            new.setPos(it.pos() + QtCore.QPointF(it.scene_rect().width() + 5, 0))
-            it.setSelected(False)
             new.setSelected(True)
         self.on_items_changed()
 
     def center_selected(self):
-        for it in self.selected_items():
-            r = it.scene_rect()
-            it.moveBy(self.cfg.bed_w / 2 - r.center().x(), self.cfg.bed_h / 2 - r.center().y())
+        sel = self.selected_items()
+        if sel:
+            c = self.selection_rect(sel).center()
+            for it in sel:
+                it.moveBy(self.cfg.bed_w / 2 - c.x(), self.cfg.bed_h / 2 - c.y())
 
     def rotate_selected(self):
-        for it in self.selected_items():
+        """Gira 90° antihorario la selección completa alrededor de su centro."""
+        sel = self.selected_items()
+        if not sel:
+            return
+        r0 = self.selection_rect(sel)
+        c = r0.center()
+        for it in sel:
+            p = it.scene_rect().center()
             it.rotate90()
+            q = it.scene_rect().center()
+            tx, ty = c.x() - (p.y() - c.y()), c.y() + (p.x() - c.x())
+            it.moveBy(tx - q.x(), ty - q.y())
+        # conservar la esquina inferior izquierda de la selección
+        r1 = self.selection_rect(sel)
+        for it in sel:
+            it.moveBy(r0.left() - r1.left(), r0.top() - r1.top())
         self.on_items_changed()
+
+    # ───────────────────────── selección y grupos ─────────────────────────
+    MAX_SEPARATE = 4000     # más objetos que esto se importan agrupados
+
+    def selection_rect(self, items=None):
+        items = self.selected_items() if items is None else items
+        r = QtCore.QRectF()
+        for it in items:
+            r = r.united(it.scene_rect()) if not r.isNull() else it.scene_rect()
+        return r
+
+    def add_shapes_item(self, name, shapes_scene, select=False):
+        """Crea un objeto a partir de formas en coordenadas de cama."""
+        pts = [p for _, polys in shapes_scene for p in polys]
+        mn = np.vstack(pts).min(axis=0)
+        item = DesignItem(name, [(c, [p - mn for p in polys]) for c, polys in shapes_scene])
+        self.scene.addItem(item)
+        item.setPos(mn[0], mn[1])
+        item.on_change = self.on_items_changed
+        if select:
+            item.setSelected(True)
+        return item
+
+    def select_all(self):
+        for it in self.all_items():
+            it.setSelected(True)
+
+    def group_selected(self):
+        sel = [i for i in self.selected_items() if isinstance(i, DesignItem)]
+        if len(sel) < 2:
+            return
+        shapes = [sh for it in sel for sh in it.scene_shapes()]
+        name = sel[0].name if len({i.name for i in sel}) == 1 else "Grupo"
+        for it in sel:
+            self.scene.removeItem(it)
+        self.add_shapes_item(name, shapes, select=True)
+        self.log(f"Agrupados {len(sel)} objetos.")
+        self.sync_layers()
+
+    def ungroup_selected(self):
+        sel = [i for i in self.selected_items() if isinstance(i, DesignItem)]
+        n = 0
+        for it in sel:
+            shapes = it.scene_shapes()
+            if len(shapes) == 1:
+                c, polys = shapes[0]
+                if len(polys) < 2:
+                    continue
+                shapes = [(c, [p]) for p in polys]     # un nivel más: cada trazo suelto
+            self.scene.removeItem(it)
+            for sh in shapes:
+                self.add_shapes_item(it.name, [sh], select=True)
+                n += 1
+        if n:
+            self.log(f"Desagrupado en {n} objetos.")
+            self.sync_layers()
+
+    def select_layer(self, color):
+        self.scene.clearSelection()
+        for it in self.design_items():
+            if color in it.layers:
+                it.setSelected(True)
+
+    # ───────────────────────── herramienta Cortar ─────────────────────────
+    def _cut_targets(self):
+        return [i for i in self.design_items()]
+
+    def replace_item_polys(self, it, cuts):
+        """cuts: {(índice_forma, índice_trazo): [tramos en coord. de cama]}.
+        Sustituye el objeto por: el resto del objeto + un objeto por cada tramo."""
+        shapes = it.scene_shapes()
+        rest, new_pieces = [], []
+        for si, (c, polys) in enumerate(shapes):
+            keep = []
+            for pi, p in enumerate(polys):
+                if (si, pi) in cuts:
+                    new_pieces += [(c, [q]) for q in cuts[(si, pi)]]
+                else:
+                    keep.append(p)
+            if keep:
+                rest.append((c, keep))
+        self.scene.removeItem(it)
+        out = []
+        if rest:
+            out.append(self.add_shapes_item(it.name, rest))
+        for sh in new_pieces:
+            out.append(self.add_shapes_item(it.name, [sh]))
+        return out
+
+    def cut_at_point(self, x, y, tol):
+        """Tijeras: corta el trazo más cercano al punto. Un trazo cerrado necesita dos cortes."""
+        pt = np.array([x, y])
+        best = None
+        for it in self._cut_targets():
+            r = it.scene_rect().adjusted(-tol, -tol, tol, tol)
+            if not r.contains(QtCore.QPointF(x, y)):
+                continue
+            for si, (c, polys) in enumerate(it.scene_shapes()):
+                for pi, p in enumerate(polys):
+                    d, sp = nearest_on_poly(p, pt)
+                    if d <= tol and (best is None or d < best[0]):
+                        best = (d, it, si, pi, sp, p)
+        if best is None:
+            self.statusBar().showMessage("Cortar: haz clic justo sobre un trazo.", 3000)
+            return
+        _, it, si, pi, sp, p = best
+        if _is_closed(p):
+            pend = getattr(self, "_cut_pending", None)
+            if pend and pend[0] is it and pend[1] == (si, pi):
+                pieces = split_poly(p, [pend[2], sp])
+                self._clear_cut_marker()
+                out = self.replace_item_polys(it, {(si, pi): pieces})
+                self.scene.clearSelection()
+                for o in out[-len(pieces):]:
+                    o.setSelected(True)
+                self.log(f"Trazo cerrado cortado en {len(pieces)} partes.")
+                self.sync_layers()
+            else:
+                self._clear_cut_marker()
+                self._cut_pending = (it, (si, pi), sp)
+                q = _point_at(p, sp)
+                pen = QtGui.QPen(QtGui.QColor("#e53935"))
+                pen.setCosmetic(True)
+                pen.setWidth(2)
+                k = 6 / max(abs(self.canvas.transform().m11()), 1e-6)
+                self._cut_marker = self.scene.addEllipse(q[0] - k / 2, q[1] - k / 2, k, k, pen)
+                self._cut_marker.setZValue(300)
+                self.statusBar().showMessage(
+                    "Trazo cerrado: haz clic en un segundo punto del mismo trazo para separarlo "
+                    "en dos (Esc para cancelar).", 6000)
+            return
+        pieces = split_poly(p, [sp])
+        if len(pieces) < 2:
+            self.statusBar().showMessage("Ese punto es el extremo del trazo: no hay nada que cortar.", 3000)
+            return
+        self._clear_cut_marker()
+        out = self.replace_item_polys(it, {(si, pi): pieces})
+        self.scene.clearSelection()
+        for o in out[-len(pieces):]:
+            o.setSelected(True)
+        self.log("Trazo cortado en 2 partes.")
+        self.sync_layers()
+
+    def cut_along_line(self, x0, y0, x1, y1):
+        """Cuchilla: corta todos los trazos que cruza la línea dibujada."""
+        self._clear_cut_marker()
+        seg = QtCore.QRectF(QtCore.QPointF(min(x0, x1), min(y0, y1)),
+                            QtCore.QPointF(max(x0, x1), max(y0, y1))).adjusted(-0.01, -0.01, 0.01, 0.01)
+        total = 0
+        new_items = []
+        for it in self._cut_targets():
+            if not it.scene_rect().intersects(seg):
+                continue
+            cuts = {}
+            for si, (c, polys) in enumerate(it.scene_shapes()):
+                for pi, p in enumerate(polys):
+                    hits = segment_hits(p, (x0, y0), (x1, y1))
+                    if hits:
+                        pieces = split_poly(p, hits)
+                        if len(pieces) > 1:
+                            cuts[(si, pi)] = pieces
+                            total += len(pieces)
+            if cuts:
+                new_items += self.replace_item_polys(it, cuts)
+        if total:
+            self.scene.clearSelection()
+            for o in new_items:
+                o.setSelected(True)
+            self.log(f"Cuchilla: {total} tramos resultantes.")
+            self.sync_layers()
+        else:
+            self.statusBar().showMessage("La línea no cruzó ningún trazo.", 3000)
+
+    def _clear_cut_marker(self):
+        m = getattr(self, "_cut_marker", None)
+        if m is not None:
+            self.scene.removeItem(m)
+        self._cut_marker = None
+        self._cut_pending = None
 
     def refresh_transform_panel(self):
         self.refresh_image_panel()
         sel = self.selected_items()
-        self.grp_obj.setEnabled(len(sel) == 1)
-        if len(sel) != 1:
-            self.lbl_obj.setText(f"{len(sel)} objetos" if sel else "—")
+        self.grp_obj.setEnabled(bool(sel))
+        self._update_palette_marks()
+        if not sel:
+            self.lbl_obj.setText("—")
             return
-        it = sel[0]
-        r = it.scene_rect()
+        r = self.selection_rect(sel)
         self._updating = True
         self.sp_x.setValue(r.left())
         self.sp_y.setValue(r.top())       # con Y hacia arriba, top() = Y mínima
         self.sp_w.setValue(r.width())
         self.sp_h.setValue(r.height())
-        self.lbl_obj.setText(it.name)
+        self.lbl_obj.setText(sel[0].name if len(sel) == 1 else f"{len(sel)} objetos")
         self._updating = False
 
     def apply_transform_panel(self):
         if self._updating:
             return
         sel = self.selected_items()
-        if len(sel) != 1:
+        if not sel:
             return
-        it = sel[0]
-        r = it.scene_rect()
+        r = self.selection_rect(sel)
         W, H = self.sp_w.value(), self.sp_h.value()
         wch = abs(W - r.width()) > 1e-3 and r.width() > 1e-6
         hch = abs(H - r.height()) > 1e-3 and r.height() > 1e-6
@@ -2440,10 +2954,24 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.chk_lock.isChecked():
                 k = kx if wch else ky
                 kx = ky = k
-            self.scale_item(it, kx, ky)
-            r = it.scene_rect()
-        it.moveBy(self.sp_x.value() - r.left(), self.sp_y.value() - r.top())
+            self.scale_items(sel, kx, ky)
+            r = self.selection_rect(sel)
+        dx, dy = self.sp_x.value() - r.left(), self.sp_y.value() - r.top()
+        for it in sel:
+            it.moveBy(dx, dy)
         self.refresh_transform_panel()
+
+    def scale_items(self, items, kx, ky):
+        """Escala la selección en X y Y respecto a su esquina inferior izquierda."""
+        r = self.selection_rect(items)
+        ox, oy = r.left(), r.top()
+        for it in items:
+            r0 = it.scene_rect()
+            t = it.transform()
+            it.setTransform(QtGui.QTransform.fromScale(t.m11() * kx, t.m22() * ky))
+            r1 = it.scene_rect()
+            tx, ty = ox + (r0.left() - ox) * kx, oy + (r0.top() - oy) * ky
+            it.moveBy(tx - r1.left(), ty - r1.top())
 
     def scale_item(self, it, kx, ky):
         """Escala en los ejes de la cama (X, Y) conservando la esquina inferior izquierda."""
@@ -2454,15 +2982,19 @@ class MainWindow(QtWidgets.QMainWindow):
         it.moveBy(r0.left() - r1.left(), r0.top() - r1.top())
 
     def scale_percent(self):
-        k = self.sp_pct.value() / 100.0
-        for it in self.selected_items():
-            self.scale_item(it, k, k)
-        self.sp_pct.setValue(100)
+        sel = self.selected_items()
+        if not sel:
+            return
+        kx = self.sp_sx.value() / 100.0
+        ky = kx if self.chk_lock.isChecked() else self.sp_sy.value() / 100.0
+        self.scale_items(sel, kx, ky)
+        self.sp_sx.setValue(100)
+        self.sp_sy.setValue(100)
         self.refresh_transform_panel()
 
     def on_items_changed(self):
         if not self._updating:
-            self.refresh_transform_panel()
+            self._panel_timer.start()
         if self.preview_item is not None:
             self.scene.removeItem(self.preview_item)
             self.preview_item = None

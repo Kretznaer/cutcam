@@ -30,7 +30,7 @@ bash instalar.sh
 ```
 
 Para recibir los cambios nuevos tienes dos opciones:
-- En el programa, pulsa **Actualizar**. Revisa si hay cambios, te los muestra y los instala; luego reinicias LaserPy.
+- En el programa, entra a **Herramientas → Buscar actualizaciones**. Revisa si hay cambios, te los muestra y los instala; luego reinicias LaserPy.
 - En la terminal, ejecuta `bash actualizar.sh`.
 
 Los archivos de prueba están en `ejemplos/`.
@@ -72,12 +72,42 @@ Los archivos de prueba están en `ejemplos/`.
 - Elige el color con el que se dibuja.
 - Si hay objetos seleccionados, los pasa a ese color, es decir, a esa capa.
 
+## Seleccionar trazos y capas
+
+**Selección:**
+- Cada trazo del archivo importado (cada elemento del SVG, entidad del DXF o trazo del PDF/AI) es un objeto propio.
+- Un clic sobre la línea selecciona solo ese trazo. Hacer clic en el interior vacío de una figura no selecciona nada.
+- Arrastra un rectángulo para seleccionar varios, o usa Ctrl+clic.
+- **Ctrl+A** selecciona todo.
+
+**Agrupar (Ctrl+G) y Desagrupar (Ctrl+Shift+G):**
+- Agrupar une los objetos seleccionados en uno solo.
+- Desagrupar separa un nivel: un grupo pasa a sus objetos, y un objeto con varios contornos (por ejemplo, un texto) pasa a contornos sueltos.
+- Los archivos con más de 4000 objetos se importan agrupados.
+
+**Paleta de capas** (abajo, como en LightBurn):
+- Clic en un color: asigna esa capa a los trazos seleccionados. También es el color con el que se dibuja.
+- Las capas que están en uso muestran su número.
+- Doble clic o clic derecho: parámetros de la capa (velocidad, potencia, pasadas, activa).
+- En la tabla de capas, doble clic en el color abre esos parámetros. **Seleccionar trazos** marca en el lienzo todos los trazos de la capa elegida.
+- Los parámetros de cada color se recuerdan aunque deje de usarse y lo vuelvas a asignar.
+
+## Cortar trazos (✂, tecla C)
+
+Funciona como las tijeras de Illustrator:
+- **Clic sobre un trazo abierto:** lo corta en ese punto y quedan dos trazos.
+- **Trazo cerrado:** clic en un punto (queda marcado en rojo) y clic en un segundo punto del mismo trazo; se separa en dos.
+- **Arrastrar una línea (cuchilla):** corta todos los trazos que cruza.
+
+Cada tramo queda como un objeto propio, así que puedes asignarle otra capa, borrarlo o moverlo.
+
 ## Escalar
 
 En el panel *Objeto seleccionado*:
 - **Mantener proporción activado:** al cambiar el ancho o el alto, el otro se ajusta solo.
 - **Mantener proporción desactivado:** el ancho y el alto se cambian por separado (deformar).
-- **Escalar %:** escala proporcional por porcentaje.
+- **Escala X / Escala Y:** porcentajes separados para cada eje. Con *Mantener proporción* activado, la Y sigue a la X. Se aplican con **Aplicar escala**.
+- Todo funciona también con varios objetos seleccionados a la vez: se escalan, mueven y rotan como un conjunto.
 
 Funciona igual con vectores e imágenes.
 
@@ -100,7 +130,7 @@ Abajo a la derecha (*Velocidad en:*) se cambia entre **mm/min** y **mm/s**. La e
 
 ## Modo oscuro
 
-Botón **Modo oscuro** en la barra superior. Se recuerda para la próxima vez.
+Menú **Ver → Modo oscuro**. Se recuerda para la próxima vez.
 
 ## Grabado de imágenes
 
