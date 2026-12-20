@@ -1,0 +1,2788 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+LaserPy - Programa de corte/grabado láser para controladores GRBL
+Pensado para la Creality Falcon 5W (también sirve para otros láser de diodo GRBL).
+
+Funciones:
+  * Importar SVG y DXF (capas por color)
+  * Mover, escalar y rotar diseños sobre la cama
+  * Capas con velocidad, potencia y pasadas
+  * Optimización de corte: piezas interiores primero + recorrido más corto
+  * Vista previa de recorrido y tiempo estimado
+  * Conexión USB a GRBL: consola, jog, encuadre, iniciar/pausar/detener
+  * Exportar G-code
+
+Dependencias:  pip install PyQt5 pyserial svgelements ezdxf numpy pymupdf
+"""
+import sys
+import os
+import re
+import math
+import time
+import queue
+import threading
+from collections import deque
+from dataclasses import dataclass
+
+import numpy as np
+from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5.QtCore import Qt, pyqtSignal
+
+try:
+    import serial
+    import serial.tools.list_ports
+except ImportError:  # la app sigue funcionando para diseñar/exportar
+    serial = None
+
+APP_NAME = "LaserPy"
+APP_VERSION = "0.4.0"
+PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
+CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  IMPORTACIÓN DE ARCHIVOS  →  {color_hex: [np.array(N,2) en mm, Y hacia arriba]}
+# ════════════════════════════════════════════════════════════════════════
+def _normalize(layers):
+    """Mueve el diseño para que su esquina inferior izquierda quede en (0,0)."""
+    pts = [p for polys in layers.values() for p in polys]
+    if not pts:
+        raise ValueError("El archivo no contiene trazos vectoriales compatibles.")
+    allp = np.vstack(pts)
+    mn = allp.min(axis=0)
+    return {c: [p - mn for p in polys] for c, polys in layers.items()}
+
+
+def _clean(poly):
+    """Quita puntos repetidos (segmentos de menos de 0.01 mm)."""
+    poly = np.asarray(poly, dtype=float)
+    if len(poly) < 2:
+        return poly
+    keep = [0]
+    for i in range(1, len(poly)):
+        if np.hypot(*(poly[i] - poly[keep[-1]])) > 0.01:
+            keep.append(i)
+    return poly[keep]
+
+
+def _svg_color(c):
+    if c is None or getattr(c, "value", None) is None:
+        return None
+    return "#%02x%02x%02x" % (c.red, c.green, c.blue)
+
+
+def load_svg(path):
+    from svgelements import (SVG, Shape, Path, Move, Line, Close)
+    svg = SVG.parse(path, reify=True, ppi=96)
+    layers = {}
+    for el in svg.elements():
+        if not isinstance(el, Shape):
+            continue
+        if str(el.values.get("visibility", "")) == "hidden" or \
+           str(el.values.get("display", "")) == "none":
+            continue
+        color = _svg_color(el.stroke) or _svg_color(el.fill) or "#000000"
+        try:
+            p = abs(Path(el))
+        except Exception:
+            continue
+        polys, cur = [], []
+        for seg in p:
+            if isinstance(seg, Move):
+                if len(cur) > 1:
+                    polys.append(cur)
+                cur = [(seg.end.x, seg.end.y)]
+                continue
+            if seg.start is None or seg.end is None:
+                continue
+            if not cur:
+                cur = [(seg.start.x, seg.start.y)]
+            if isinstance(seg, (Line, Close)):
+                cur.append((seg.end.x, seg.end.y))
+            else:  # curvas: Bézier, arcos...
+                try:
+                    L = seg.length(error=1e-4) * PX_TO_MM
+                except Exception:
+                    L = 10
+                n = max(4, int(math.ceil(L / CURVE_STEP_MM)))
+                pts = seg.npoint(np.linspace(0, 1, n + 1)[1:])
+                cur.extend(map(tuple, pts))
+        if len(cur) > 1:
+            polys.append(cur)
+        for poly in polys:
+            a = np.array(poly, dtype=float) * PX_TO_MM
+            a[:, 1] *= -1  # SVG tiene Y hacia abajo; la máquina hacia arriba
+            a = _clean(a)
+            if len(a) > 1:
+                layers.setdefault(color, []).append(a)
+    return _normalize(layers)
+
+
+def load_dxf(path):
+    import ezdxf
+    from ezdxf import path as ezpath
+    from ezdxf import colors as ezcolors
+
+    doc = ezdxf.readfile(path)
+    units = doc.header.get("$INSUNITS", 4)
+    factor = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}.get(units, 1.0)
+
+    def layer_ok(name):
+        lay = doc.layers.get(name) if doc.layers.has_entry(name) else None
+        return lay is None or (lay.is_on() and not lay.is_frozen())
+
+    def color_of(e):
+        if e.dxf.hasattr("true_color"):
+            return "#%02x%02x%02x" % ezcolors.int2rgb(e.dxf.true_color)
+        c = e.dxf.get("color", 256)
+        if c == 256 and doc.layers.has_entry(e.dxf.layer):
+            lay = doc.layers.get(e.dxf.layer)
+            if lay.dxf.hasattr("true_color"):
+                return "#%02x%02x%02x" % ezcolors.int2rgb(lay.dxf.true_color)
+            c = abs(lay.color)
+        if c in (0, 7, 256):
+            return "#000000"
+        return "#%02x%02x%02x" % tuple(ezcolors.aci2rgb(c))
+
+    supported = {"LINE", "LWPOLYLINE", "POLYLINE", "CIRCLE", "ARC",
+                 "ELLIPSE", "SPLINE"}
+
+    def walk(entities, depth=0):
+        for e in entities:
+            if e.dxftype() == "INSERT" and depth < 8:
+                try:
+                    yield from walk(e.virtual_entities(), depth + 1)
+                except Exception:
+                    pass
+            else:
+                yield e
+
+    layers = {}
+    for e in walk(doc.modelspace()):
+        if e.dxftype() not in supported or not layer_ok(e.dxf.layer):
+            continue
+        try:
+            p = ezpath.make_path(e)
+        except Exception:
+            continue
+        col = color_of(e)
+        for sub in p.sub_paths():
+            pts = [(v.x, v.y) for v in sub.flattening(0.05)]
+            a = _clean(np.array(pts, dtype=float) * factor)
+            if len(a) > 1:
+                layers.setdefault(col, []).append(a)
+    return _normalize(layers)
+
+
+def _open_pdf(path):
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        try:
+            import fitz
+        except ImportError:
+            raise ValueError("Para abrir PDF/AI instala PyMuPDF:  pip install pymupdf")
+    try:
+        return fitz.open(path, filetype="pdf")
+    except Exception:
+        if path.lower().endswith(".ai"):
+            raise ValueError("Este .ai no tiene contenido PDF. En Illustrator usa 'Guardar como' "
+                             "y marca 'Crear archivo compatible con PDF', o exporta a PDF/SVG.")
+        raise
+
+
+def pdf_page_count(path):
+    return len(_open_pdf(path))
+
+
+def load_pdf(path, page_index=0):
+    """Vectores de una página PDF (o .ai compatible con PDF). Los textos deben
+    estar convertidos a contornos; las imágenes incrustadas se ignoran."""
+    doc = _open_pdf(path)
+    page = doc[page_index]
+    PT = 25.4 / 72.0  # puntos → mm
+    layers = {}
+
+    def rgb(c):
+        return "#%02x%02x%02x" % tuple(int(round(max(0, min(1, v)) * 255)) for v in c[:3])
+
+    def flush(cur, closed, color):
+        if len(cur) > 1:
+            if closed and np.hypot(cur[0][0] - cur[-1][0], cur[0][1] - cur[-1][1]) > 1e-6:
+                cur.append(cur[0])
+            a = np.array(cur, dtype=float) * PT
+            a[:, 1] *= -1
+            a = _clean(a)
+            if len(a) > 1:
+                layers.setdefault(color, []).append(a)
+
+    for d in page.get_drawings():
+        stroke, fill = d.get("color"), d.get("fill")
+        if stroke is None and fill is None:
+            continue
+        if stroke is None and fill is not None and min(fill[:3]) > 0.98:
+            continue  # fondos/rellenos blancos
+        color = rgb(stroke if stroke is not None else fill)
+        closed = bool(d.get("closePath")) or fill is not None
+        cur = []
+        for it in d["items"]:
+            op = it[0]
+            if op == "re":
+                flush(cur, closed, color); cur = []
+                r = it[1]
+                flush([(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1), (r.x0, r.y0)],
+                      False, color)
+                continue
+            if op == "qu":
+                flush(cur, closed, color); cur = []
+                q = it[1]
+                pts = [q.ul, q.ur, q.lr, q.ll, q.ul]
+                flush([(p.x, p.y) for p in pts], False, color)
+                continue
+            start = it[1]
+            if cur and np.hypot(cur[-1][0] - start.x, cur[-1][1] - start.y) > 1e-3:
+                flush(cur, False, color)
+                cur = []
+            if not cur:
+                cur = [(start.x, start.y)]
+            if op == "l":
+                cur.append((it[2].x, it[2].y))
+            elif op == "c":
+                p0, p1, p2, p3 = [np.array([p.x, p.y]) for p in it[1:5]]
+                L = (np.linalg.norm(p1 - p0) + np.linalg.norm(p2 - p1) +
+                     np.linalg.norm(p3 - p2)) * PT
+                n = max(4, int(math.ceil(L / CURVE_STEP_MM)))
+                t = np.linspace(0, 1, n + 1)[1:, None]
+                pts = ((1 - t) ** 3) * p0 + 3 * ((1 - t) ** 2) * t * p1 + \
+                      3 * (1 - t) * t ** 2 * p2 + t ** 3 * p3
+                cur.extend(map(tuple, pts))
+        flush(cur, closed, color)
+    return _normalize(layers)
+
+
+def load_file(path, page_index=0):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".svg":
+        return load_svg(path)
+    if ext == ".dxf":
+        return load_dxf(path)
+    if ext in (".pdf", ".ai"):
+        return load_pdf(path, page_index)
+    raise ValueError("Formato no soportado: " + ext)
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  CAPAS Y CONFIGURACIÓN
+# ════════════════════════════════════════════════════════════════════════
+@dataclass
+class Layer:
+    color: str
+    enabled: bool = True
+    speed: int = 400       # mm/min
+    power: float = 100.0   # %
+    passes: int = 1
+
+
+class Config:
+    """Ajustes guardados entre sesiones (QSettings)."""
+    def __init__(self):
+        self.s = QtCore.QSettings("LaserPy", "LaserPy")
+
+    def get(self, key, default, typ):
+        v = self.s.value(key, default)
+        try:
+            return typ(v)
+        except (TypeError, ValueError):
+            return default
+
+    @property
+    def bed_w(self): return self.get("bed_w", 400.0, float)
+    @property
+    def bed_h(self): return self.get("bed_h", 415.0, float)
+    @property
+    def smax(self): return self.get("smax", 1000, int)
+    @property
+    def rapid(self): return self.get("rapid", 6000, int)
+    @property
+    def baud(self): return self.get("baud", 115200, int)
+    @property
+    def speed_unit(self): return str(self.s.value("speed_unit", "mm/min"))
+    @property
+    def dark(self): return str(self.s.value("dark", "false")).lower() in ("true", "1")
+
+    def set(self, key, value):
+        self.s.setValue(key, value)
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  TRAYECTORIAS: ORDEN DE CORTE Y G-CODE
+# ════════════════════════════════════════════════════════════════════════
+def transform_poly(T, poly):
+    x, y = poly[:, 0], poly[:, 1]
+    nx = T.m11() * x + T.m21() * y + T.m31()
+    ny = T.m12() * x + T.m22() * y + T.m32()
+    return np.column_stack([nx, ny])
+
+
+def optimize_order(polys, start=(0.0, 0.0)):
+    """Interiores primero (para que la pieza no se mueva al soltarse)
+    y luego vecino más cercano. Los cerrados empiezan en su punto más cercano."""
+    n = len(polys)
+    if n == 0:
+        return []
+    closed = np.array([np.hypot(*(p[0] - p[-1])) < 0.02 for p in polys])
+    bb = np.array([[p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()]
+                   for p in polys])
+    # profundidad = cuántos contornos cerrados contienen (por caja) a este
+    depth = np.zeros(n, dtype=int)
+    cb = bb[closed]
+    if len(cb):
+        area_c = (cb[:, 2] - cb[:, 0]) * (cb[:, 3] - cb[:, 1])
+        for i in range(n):
+            a_i = (bb[i, 2] - bb[i, 0]) * (bb[i, 3] - bb[i, 1])
+            inside = ((cb[:, 0] <= bb[i, 0] + 1e-6) & (cb[:, 1] <= bb[i, 1] + 1e-6) &
+                      (cb[:, 2] >= bb[i, 2] - 1e-6) & (cb[:, 3] >= bb[i, 3] - 1e-6) &
+                      (area_c > a_i + 1e-6))
+            depth[i] = int(inside.sum())
+
+    pos = np.array(start, dtype=float)
+    result = []
+    for d in sorted(set(depth.tolist()), reverse=True):
+        remaining = [i for i in range(n) if depth[i] == d]
+        while remaining:
+            best, best_d, best_mode = None, 1e18, None
+            for i in remaining:
+                p = polys[i]
+                if closed[i]:
+                    dists = np.hypot(p[:-1, 0] - pos[0], p[:-1, 1] - pos[1])
+                    k = int(dists.argmin())
+                    if dists[k] < best_d:
+                        best, best_d, best_mode = i, dists[k], ("rot", k)
+                else:
+                    d0 = np.hypot(*(p[0] - pos))
+                    d1 = np.hypot(*(p[-1] - pos))
+                    if d0 < best_d:
+                        best, best_d, best_mode = i, d0, ("fwd", 0)
+                    if d1 < best_d:
+                        best, best_d, best_mode = i, d1, ("rev", 0)
+            p = polys[best]
+            if best_mode[0] == "rot" and best_mode[1] > 0:
+                k = best_mode[1]
+                body = np.vstack([p[k:-1], p[:k]])
+                p = np.vstack([body, body[:1]])
+            elif best_mode[0] == "rev":
+                p = p[::-1]
+            result.append(p)
+            pos = p[-1]
+            remaining.remove(best)
+    return result
+
+
+# ── Imágenes (grabado raster) ───────────────────────────────────────────
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp")
+IMAGE_MODES = [("floyd", "Dithering Floyd-Steinberg"),
+               ("bayer", "Dithering ordenado (Bayer)"),
+               ("gris", "Escala de grises (potencia variable)"),
+               ("umbral", "Umbral (blanco y negro)")]
+
+
+@dataclass
+class ImageSettings:
+    enabled: bool = True
+    mode: str = "floyd"
+    speed: int = 3000        # mm/min
+    pmax: float = 60.0       # %
+    pmin: float = 0.0        # % (solo escala de grises)
+    interval: float = 0.1    # mm entre líneas (0.1 = 10 líneas/mm ≈ 254 DPI)
+    passes: int = 1
+    brightness: int = 0      # -100..100
+    contrast: int = 0        # -100..100
+    threshold: int = 128     # 0..255 (modo umbral)
+    invert: bool = False
+    bidir: bool = True
+    overscan: float = 2.5    # mm
+
+
+def load_image(path):
+    """Devuelve (imagen PIL en escala de grises, ancho sugerido en mm)."""
+    from PIL import Image
+    img = Image.open(path)
+    img.load()
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        img = Image.alpha_composite(bg, img)   # transparente → blanco
+    gray = img.convert("L")
+    dpi = img.info.get("dpi", (0, 0))[0] if isinstance(img.info.get("dpi"), tuple) else 0
+    if dpi and dpi > 30:
+        w_mm = gray.width / float(dpi) * 25.4
+    else:
+        w_mm = gray.width * 0.1
+    w_mm = max(5.0, min(w_mm, 150.0))
+    return gray, w_mm
+
+
+_BAYER8 = np.array([[0, 32, 8, 40, 2, 34, 10, 42], [48, 16, 56, 24, 50, 18, 58, 26],
+                    [12, 44, 4, 36, 14, 46, 6, 38], [60, 28, 52, 20, 62, 30, 54, 22],
+                    [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25],
+                    [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21]]) / 64.0
+
+
+def process_image(src, w_mm, h_mm, s):
+    """Convierte la imagen en una matriz de potencias (%) a la resolución de grabado.
+    Fila 0 = parte superior de la imagen. 0 = láser apagado."""
+    from PIL import Image, ImageEnhance, ImageOps
+    pw = max(1, int(round(w_mm / s.interval)))
+    ph = max(1, int(round(h_mm / s.interval)))
+    img = src.resize((pw, ph), Image.LANCZOS)
+    if s.brightness:
+        img = ImageEnhance.Brightness(img).enhance(max(0.0, 1 + s.brightness / 100.0))
+    if s.contrast:
+        img = ImageEnhance.Contrast(img).enhance(max(0.0, 1 + s.contrast / 100.0))
+    if s.invert:
+        img = ImageOps.invert(img)
+    a = np.asarray(img, dtype=np.float32) / 255.0
+    if s.mode == "gris":
+        dark = 1.0 - a
+        p = np.where(dark > 0.02, s.pmin + (s.pmax - s.pmin) * dark, 0.0)
+    elif s.mode == "umbral":
+        p = np.where(np.asarray(img) < s.threshold, s.pmax, 0.0)
+    elif s.mode == "bayer":
+        tile = np.tile(_BAYER8, (ph // 8 + 1, pw // 8 + 1))[:ph, :pw]
+        p = np.where(a < tile + 1.0 / 128, s.pmax, 0.0)
+    else:  # Floyd-Steinberg (implementado en C dentro de Pillow)
+        dither = getattr(Image, "Dither", Image).FLOYDSTEINBERG
+        b = np.asarray(img.convert("1", dither=dither))
+        p = np.where(b, 0.0, s.pmax)
+    return p.astype(np.float32)
+
+
+# ── Trabajo = lista de operaciones ──────────────────────────────────────
+class VectorOp:
+    kind = "vector"
+
+    def __init__(self, layer, polys):
+        self.layer, self.polys = layer, polys
+
+
+class RasterOp:
+    kind = "raster"
+
+    def __init__(self, s, grid, x0, y0, w, h):
+        self.s, self.grid = s, grid
+        self.x0, self.y0 = x0, y0                 # esquina inferior izquierda (mm)
+        self.dx = w / grid.shape[1]
+        self.dy = h / grid.shape[0]
+        self.w, self.h = w, h
+
+
+def build_job(items, layers):
+    """Primero las imágenes (grabado) y luego las capas vectoriales en su orden."""
+    job = []
+    for it in items:
+        if getattr(it, "is_image", False) and it.settings.enabled:
+            grid = it.processed_grid()
+            if grid is not None and grid.any():
+                r = it.scene_rect()
+                job.append(RasterOp(it.settings, grid, r.left(), r.top(), r.width(), r.height()))
+    pos = (0.0, 0.0)
+    vitems = [i for i in items if not getattr(i, "is_image", False)]
+    for lay in layers:
+        if not lay.enabled:
+            continue
+        polys = []
+        for it in vitems:
+            T = it.sceneTransform()
+            for poly in it.layers.get(lay.color, []):
+                polys.append(transform_poly(T, poly))
+        if polys:
+            ordered = optimize_order(polys, pos)
+            pos = tuple(ordered[-1][-1])
+            job.append(VectorOp(lay, ordered))
+    return job
+
+
+def job_bounds(job):
+    mins, maxs = [], []
+    for op in job:
+        if op.kind == "vector":
+            pts = np.vstack(op.polys)
+            mins.append(pts.min(axis=0)); maxs.append(pts.max(axis=0))
+        else:
+            mins.append(np.array([op.x0, op.y0])); maxs.append(np.array([op.x0 + op.w, op.y0 + op.h]))
+    return np.min(mins, axis=0), np.max(maxs, axis=0)
+
+
+def _raster_rows(op):
+    """Filas con algo que grabar: (fila, col_inicio, col_fin)."""
+    for r in range(op.grid.shape[0]):
+        nz = np.flatnonzero(op.grid[r])
+        if len(nz):
+            yield r, int(nz[0]), int(nz[-1]) + 1
+
+
+def estimate_time(job, rapid, offset=(0, 0)):
+    """Tiempo aproximado en segundos (sin contar aceleraciones)."""
+    t = 0.0
+    pos = np.array(offset, dtype=float)
+    for op in job:
+        if op.kind == "vector":
+            for _ in range(op.layer.passes):
+                for p in op.polys:
+                    t += np.hypot(*(p[0] - pos)) / rapid * 60
+                    t += np.hypot(*np.diff(p, axis=0).T).sum() / max(op.layer.speed, 1) * 60
+                    pos = p[-1]
+        else:
+            s = op.s
+            rows = list(_raster_rows(op))
+            line = sum((b - a) * op.dx + 2 * s.overscan for _, a, b in rows)
+            if not s.bidir:
+                line *= 2   # regreso en vacío
+            t += s.passes * (line / max(s.speed, 1) * 60 + len(rows) * 0.05)
+    return t
+
+
+def _vector_gcode(op, smax, ox, oy):
+    lay = op.layer
+    S = int(round(max(0.0, min(100.0, lay.power)) / 100.0 * smax))
+    g = [f"; Capa {lay.color}  vel={lay.speed} mm/min  pot={lay.power:g}%  pasadas={lay.passes}"]
+    for n in range(lay.passes):
+        if lay.passes > 1:
+            g.append(f"; pasada {n + 1}/{lay.passes}")
+        for p in op.polys:
+            g.append(f"G0 X{p[0, 0] + ox:.3f} Y{p[0, 1] + oy:.3f}")
+            g.append(f"G1 X{p[1, 0] + ox:.3f} Y{p[1, 1] + oy:.3f} S{S} F{lay.speed}")
+            g.extend(f"G1 X{x + ox:.3f} Y{y + oy:.3f}" for x, y in p[2:])
+    return g
+
+
+def _raster_gcode(op, smax, ox, oy):
+    s = op.s
+    H, W = op.grid.shape
+    S = np.rint(np.clip(op.grid, 0, 100) / 100.0 * smax).astype(int)
+    g = [f"; Imagen {W}x{H} px  {op.w:.1f}x{op.h:.1f} mm  modo={s.mode}  vel={s.speed}  "
+         f"pot={s.pmax:g}%  intervalo={s.interval} mm"]
+    x0 = op.x0 + ox
+    for n in range(s.passes):
+        direction = 1
+        for r, a, b in _raster_rows(op):
+            y = op.y0 + oy + (H - 1 - r + 0.5) * op.dy
+            seg = S[r, a:b]
+            cuts = np.flatnonzero(np.diff(seg)) + 1
+            starts = np.concatenate(([0], cuts))
+            ends = np.concatenate((cuts, [len(seg)]))
+            xa, xb = x0 + a * op.dx, x0 + b * op.dx
+            if direction > 0:
+                g.append(f"G0 X{xa - s.overscan:.2f} Y{y:.3f}")
+                g.append(f"G1 X{xa:.2f} S0 F{s.speed}")
+                for st, en in zip(starts, ends):
+                    g.append(f"G1 X{x0 + (a + en) * op.dx:.2f} S{seg[st]}")
+                g.append(f"G1 X{xb + s.overscan:.2f} S0")
+            else:
+                g.append(f"G0 X{xb + s.overscan:.2f} Y{y:.3f}")
+                g.append(f"G1 X{xb:.2f} S0 F{s.speed}")
+                for st, en in zip(starts[::-1], ends[::-1]):
+                    g.append(f"G1 X{x0 + (a + st) * op.dx:.2f} S{seg[st]}")
+                g.append(f"G1 X{xa - s.overscan:.2f} S0")
+            if s.bidir:
+                direction = -direction
+    return g
+
+
+def generate_gcode(job, smax, offset=(0.0, 0.0), home=(0.0, 0.0)):
+    """G-code para GRBL en modo láser ($32=1) con M4 (potencia dinámica)."""
+    ox, oy = offset
+    g = [f"; {APP_NAME} - G-code para GRBL (modo laser $32=1)",
+         "G21 ; milimetros", "G90 ; coordenadas absolutas", "M5", "M4 S0"]
+    for op in job:
+        g += _vector_gcode(op, smax, ox, oy) if op.kind == "vector" else _raster_gcode(op, smax, ox, oy)
+    g += ["M5 S0", f"G0 X{home[0]:.3f} Y{home[1]:.3f}", "; fin"]
+    return g
+
+
+def frame_gcode(mn, mx, offset=(0.0, 0.0), speed=3000):
+    """Recorre el rectángulo del trabajo con el láser APAGADO."""
+    ox, oy = offset
+    x0, y0, x1, y1 = mn[0] + ox, mn[1] + oy, mx[0] + ox, mx[1] + oy
+    return ["G21", "G90", "M5",
+            f"G0 X{x0:.3f} Y{y0:.3f}",
+            f"G1 X{x1:.3f} Y{y0:.3f} F{speed}",
+            f"G1 X{x1:.3f} Y{y1:.3f}",
+            f"G1 X{x0:.3f} Y{y1:.3f}",
+            f"G1 X{x0:.3f} Y{y0:.3f}"]
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  FORMAS Y TEXTO (herramientas de dibujo)
+# ════════════════════════════════════════════════════════════════════════
+def shape_polys(kind, x0, y0, x1, y1, sides=6):
+    """Polilíneas (mm) de una forma definida por dos esquinas."""
+    if kind == "line":
+        return [np.array([[x0, y0], [x1, y1]], dtype=float)]
+    xa, xb = sorted((x0, x1))
+    ya, yb = sorted((y0, y1))
+    if kind == "rect":
+        return [np.array([[xa, ya], [xb, ya], [xb, yb], [xa, yb], [xa, ya]], dtype=float)]
+    cx, cy, rx, ry = (xa + xb) / 2, (ya + yb) / 2, (xb - xa) / 2, (yb - ya) / 2
+    if kind == "ellipse":
+        perim = math.pi * (3 * (rx + ry) - math.sqrt(max((3 * rx + ry) * (rx + 3 * ry), 0)))
+        n = max(32, int(perim / CURVE_STEP_MM))
+        t = np.linspace(0, 2 * np.pi, n + 1)
+    else:  # polígono regular, con un vértice arriba
+        t = np.pi / 2 + np.linspace(0, 2 * np.pi, sides + 1)
+    pts = np.column_stack([cx + rx * np.cos(t), cy + ry * np.sin(t)])
+    pts[-1] = pts[0]
+    return [pts]
+
+
+def text_to_polys(text, family="Sans Serif", height_mm=10.0, bold=False, italic=False):
+    """Convierte texto en contornos (mm). height_mm = altura de las mayúsculas."""
+    font = QtGui.QFont(family)
+    font.setPointSizeF(200)
+    font.setBold(bold)
+    font.setItalic(italic)
+    fm = QtGui.QFontMetricsF(font)
+    path = QtGui.QPainterPath()
+    y = 0.0
+    for line in text.split("\n"):
+        path.addText(0, y, font, line)
+        y += fm.lineSpacing()
+    k = height_mm / max(fm.capHeight(), 1e-6)
+    polys = []
+    for poly in path.toSubpathPolygons():
+        a = np.array([[p.x(), -p.y()] for p in poly], dtype=float) * k
+        if len(a) > 1:
+            if np.hypot(*(a[0] - a[-1])) > 1e-6:
+                a = np.vstack([a, a[:1]])
+            a = _clean(a)
+            if len(a) > 1:
+                polys.append(a)
+    return polys
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  COMUNICACIÓN CON GRBL (hilo aparte, protocolo de conteo de caracteres)
+# ════════════════════════════════════════════════════════════════════════
+class GrblLink(QtCore.QThread):
+    sig_log = pyqtSignal(str)
+    sig_status = pyqtSignal(dict)
+    sig_progress = pyqtSignal(int, int)
+    sig_connected = pyqtSignal(bool)
+    sig_setting = pyqtSignal(int, str)
+    sig_job_done = pyqtSignal(bool)
+
+    RX_BUFFER = 127  # GRBL tiene 128 bytes de búfer serial
+
+    def __init__(self, port, baud):
+        super().__init__()
+        self.port, self.baud = port, baud
+        self._quit = False
+        self._lock = threading.Lock()
+        self._pending = deque()     # (línea, es_trabajo)
+        self._inflight = deque()    # (bytes, es_trabajo, línea)
+        self._inflight_bytes = 0
+        self._rt = queue.Queue()    # comandos de tiempo real
+        self._reset_at = None
+        self.job_total = 0
+        self.job_acked = 0
+        self.in_job = False
+        self.wco = (0.0, 0.0, 0.0)
+
+    # ── API llamada desde la interfaz ──
+    def send_line(self, line):
+        with self._lock:
+            self._pending.append((line.strip(), False))
+
+    def send_lines(self, lines):
+        with self._lock:
+            for l in lines:
+                l = l.split(";")[0].strip()
+                if l:
+                    self._pending.append((l, False))
+
+    def start_job(self, lines):
+        clean = [l.split(";")[0].strip() for l in lines]
+        clean = [l for l in clean if l]
+        with self._lock:
+            self._pending.extend((l, True) for l in clean)
+            self.job_total = len(clean)
+            self.job_acked = 0
+            self.in_job = True
+        self.sig_progress.emit(0, self.job_total)
+
+    def realtime(self, b):
+        self._rt.put(b)
+
+    def pause(self):
+        self.realtime(b"!")
+
+    def resume(self):
+        self.realtime(b"~")
+
+    def stop_job(self):
+        """Retención de avance y luego reset suave: detiene el láser en seco."""
+        with self._lock:
+            self._pending.clear()
+        self.realtime(b"!")
+        self._reset_at = time.time() + 0.3
+
+    def close_link(self):
+        self._quit = True
+
+    # ── hilo ──
+    def run(self):
+        try:
+            ser = serial.Serial(self.port, self.baud, timeout=0.02)
+        except Exception as e:
+            self.sig_log.emit(f"✖ No se pudo abrir {self.port}: {e}")
+            self.sig_connected.emit(False)
+            return
+        self.sig_connected.emit(True)
+        self.sig_log.emit(f"✔ Conectado a {self.port} @ {self.baud}")
+        time.sleep(1.5)            # GRBL se reinicia al abrir el puerto
+        ser.write(b"\r\n\r\n")
+        time.sleep(0.2)
+        self.send_line("$$")       # leer configuración ($30, $32...)
+        buf = b""
+        last_poll = 0.0
+        try:
+            while not self._quit:
+                while not self._rt.empty():
+                    ser.write(self._rt.get())
+                if self._reset_at and time.time() >= self._reset_at:
+                    ser.write(b"\x18")
+                    self._reset_at = None
+                now = time.time()
+                if now - last_poll > 0.25:
+                    ser.write(b"?")
+                    last_poll = now
+                self._fill(ser)
+                data = ser.read(512)
+                if data:
+                    buf += data
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        self._handle(line.decode("ascii", "ignore").strip())
+        except Exception as e:
+            self.sig_log.emit(f"✖ Error de comunicación: {e}")
+        finally:
+            try:
+                ser.write(b"!")
+                ser.write(b"\x18")   # al desconectar, el láser queda apagado
+                ser.close()
+            except Exception:
+                pass
+            if self.in_job:
+                self.in_job = False
+                self.sig_job_done.emit(False)
+            self.sig_connected.emit(False)
+            self.sig_log.emit("Desconectado.")
+
+    def _fill(self, ser):
+        with self._lock:
+            while self._pending:
+                line, is_job = self._pending[0]
+                n = len(line) + 1
+                if self._inflight_bytes + n > self.RX_BUFFER:
+                    break
+                ser.write((line + "\n").encode("ascii", "ignore"))
+                self._pending.popleft()
+                self._inflight.append((n, is_job, line))
+                self._inflight_bytes += n
+                if not is_job:
+                    self.sig_log.emit("» " + line)
+
+    def _handle(self, line):
+        if not line:
+            return
+        if line.startswith("<"):
+            self._parse_status(line)
+            return
+        if line == "ok" or line.startswith("error"):
+            with self._lock:
+                if self._inflight:
+                    n, is_job, sent = self._inflight.popleft()
+                    self._inflight_bytes -= n
+                else:
+                    is_job, sent = False, ""
+            if line.startswith("error"):
+                self.sig_log.emit(f"✖ {line}  ← {sent}")
+            if is_job:
+                self.job_acked += 1
+                if self.job_acked % 20 == 0 or self.job_acked == self.job_total:
+                    self.sig_progress.emit(self.job_acked, self.job_total)
+                if self.job_acked >= self.job_total and self.in_job:
+                    self.in_job = False
+                    self.sig_job_done.emit(True)
+            return
+        if line.startswith("Grbl") or line.startswith("[MSG:Reset"):
+            with self._lock:
+                self._pending.clear()
+                self._inflight.clear()
+                self._inflight_bytes = 0
+            if self.in_job:
+                self.in_job = False
+                self.sig_job_done.emit(False)
+        m = re.match(r"^\$(\d+)=(.+)$", line)
+        if m:
+            self.sig_setting.emit(int(m.group(1)), m.group(2).strip())
+        self.sig_log.emit(line)
+
+    def _parse_status(self, line):
+        parts = line.strip("<>").split("|")
+        st = {"state": parts[0]}
+        mpos = wpos = None
+        for p in parts[1:]:
+            if ":" not in p:
+                continue
+            k, v = p.split(":", 1)
+            vals = [float(x) for x in v.split(",") if x]
+            if k == "MPos":
+                mpos = vals
+            elif k == "WPos":
+                wpos = vals
+            elif k == "WCO":
+                self.wco = tuple(vals + [0, 0, 0])[:3]
+            elif k == "FS" and vals:
+                st["feed"] = vals[0]
+                st["spindle"] = vals[1] if len(vals) > 1 else 0
+        if wpos is None and mpos is not None:
+            wpos = [mpos[i] - self.wco[i] for i in range(min(3, len(mpos)))]
+        if mpos is None and wpos is not None:
+            mpos = [wpos[i] + self.wco[i] for i in range(min(3, len(wpos)))]
+        st["wpos"] = wpos or [0, 0, 0]
+        st["mpos"] = mpos or [0, 0, 0]
+        self.sig_status.emit(st)
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  LIENZO
+# ════════════════════════════════════════════════════════════════════════
+class DesignItem(QtWidgets.QGraphicsItem):
+    """Un diseño vectorial. Coordenadas locales en mm con Y hacia arriba."""
+    dark = False   # modo oscuro: los trazos negros se dibujan claros (solo en pantalla)
+
+    def __init__(self, name, layers):
+        super().__init__()
+        self.name = name
+        self.hidden_colors = set()
+        self.on_change = None
+        self.set_layers(layers)
+        self.setFlags(QtWidgets.QGraphicsItem.ItemIsMovable |
+                      QtWidgets.QGraphicsItem.ItemIsSelectable |
+                      QtWidgets.QGraphicsItem.ItemSendsGeometryChanges)
+
+    def set_layers(self, layers):
+        self.prepareGeometryChange()
+        self.layers = layers
+        self.paths = {}
+        rect = QtCore.QRectF()
+        for color, polys in layers.items():
+            pp = QtGui.QPainterPath()
+            for poly in polys:
+                pp.moveTo(poly[0, 0], poly[0, 1])
+                for x, y in poly[1:]:
+                    pp.lineTo(x, y)
+            self.paths[color] = pp
+            rect = rect.united(pp.boundingRect())
+        self.rect = rect
+        self.setTransformOriginPoint(rect.center())
+        self.update()
+
+    def boundingRect(self):
+        return self.rect.adjusted(-1, -1, 1, 1)
+
+    def scene_rect(self):
+        return self.mapRectToScene(self.rect)
+
+    def rotate90(self):
+        """Gira 90° antihorario conservando la esquina inferior izquierda en la cama."""
+        r0 = self.scene_rect()
+        rot = {c: [np.column_stack([-p[:, 1], p[:, 0]]) for p in ps] for c, ps in self.layers.items()}
+        self.set_layers(_normalize(rot))
+        t = self.transform()
+        self.setTransform(QtGui.QTransform.fromScale(t.m22(), t.m11()))
+        r1 = self.scene_rect()
+        self.moveBy(r0.left() - r1.left(), r0.top() - r1.top())
+        if self.on_change:
+            self.on_change()
+
+    def paint(self, painter, option, widget=None):
+        for color, pp in self.paths.items():
+            qc = QtGui.QColor(color)
+            if DesignItem.dark and qc.lightness() < 70:
+                qc = QtGui.QColor("#e8e8e8")
+            pen = QtGui.QPen(qc)
+            pen.setCosmetic(True)
+            pen.setWidthF(1.3)
+            if color in self.hidden_colors:
+                pen.setStyle(Qt.DotLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(pp)
+        if self.isSelected():
+            pen = QtGui.QPen(QtGui.QColor("#1e88e5"))
+            pen.setCosmetic(True)
+            pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.rect)
+
+    def itemChange(self, change, value):
+        if change in (QtWidgets.QGraphicsItem.ItemPositionHasChanged,
+                      QtWidgets.QGraphicsItem.ItemScaleHasChanged,
+                      QtWidgets.QGraphicsItem.ItemRotationHasChanged,
+                      QtWidgets.QGraphicsItem.ItemTransformHasChanged):
+            if self.on_change:
+                self.on_change()
+        return super().itemChange(change, value)
+
+
+class ImageItem(QtWidgets.QGraphicsItem):
+    """Imagen para grabar. Se muestra ya procesada (como quedará grabada)."""
+    is_image = True
+
+    def __init__(self, name, gray, w_mm, settings=None):
+        super().__init__()
+        self.name = name
+        self.src = gray
+        self.settings = settings or ImageSettings()
+        self.on_change = None
+        self._grid = None
+        self._qimg = None
+        self.dirty = True
+        self._set_rect(w_mm, w_mm * gray.height / gray.width)
+        self.setFlags(QtWidgets.QGraphicsItem.ItemIsMovable |
+                      QtWidgets.QGraphicsItem.ItemIsSelectable |
+                      QtWidgets.QGraphicsItem.ItemSendsGeometryChanges)
+        self.refresh()
+
+    def _set_rect(self, w, h):
+        self.prepareGeometryChange()
+        self.rect = QtCore.QRectF(0, 0, w, h)
+        self.setTransformOriginPoint(QtCore.QPointF(0, 0))
+
+    def boundingRect(self):
+        return self.rect.adjusted(-1, -1, 1, 1)
+
+    def scene_rect(self):
+        return self.mapRectToScene(self.rect)
+
+    def phys_size(self):
+        r = self.scene_rect()
+        return r.width(), r.height()
+
+    def rotate90(self):
+        from PIL import Image
+        r0 = self.scene_rect()
+        self.src = self.src.transpose(getattr(Image, "Transpose", Image).ROTATE_90)
+        self._set_rect(self.rect.height(), self.rect.width())
+        t = self.transform()
+        self.setTransform(QtGui.QTransform.fromScale(t.m22(), t.m11()))
+        r1 = self.scene_rect()
+        self.moveBy(r0.left() - r1.left(), r0.top() - r1.top())
+        self.dirty = True
+        self.refresh()
+
+    def refresh(self):
+        """Reprocesa la imagen con los ajustes y el tamaño actuales."""
+        w, h = self.phys_size()
+        self._grid = process_image(self.src, w, h, self.settings)
+        pmax = max(self.settings.pmax, 1e-6)
+        shade = (255 - np.clip(self._grid / pmax, 0, 1) * 235).astype(np.uint8)
+        shade = np.ascontiguousarray(shade)
+        hh, ww = shade.shape
+        self._qimg = QtGui.QImage(shade.data, ww, hh, ww, QtGui.QImage.Format_Grayscale8).copy()
+        self.dirty = False
+        self.update()
+
+    def processed_grid(self):
+        if self.dirty or self._grid is None:
+            self.refresh()
+        return self._grid
+
+    def paint(self, painter, option, widget=None):
+        painter.save()
+        if not self.settings.enabled:
+            painter.setOpacity(0.35)
+        # la vista tiene Y hacia arriba: se voltea para que la imagen no salga invertida
+        painter.translate(0, self.rect.height())
+        painter.scale(1, -1)
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, False)
+        painter.drawImage(QtCore.QRectF(0, 0, self.rect.width(), self.rect.height()), self._qimg)
+        painter.restore()
+        if self.isSelected():
+            pen = QtGui.QPen(QtGui.QColor("#1e88e5"))
+            pen.setCosmetic(True)
+            pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            painter.drawRect(self.rect)
+
+    def itemChange(self, change, value):
+        if change in (QtWidgets.QGraphicsItem.ItemScaleHasChanged,
+                      QtWidgets.QGraphicsItem.ItemTransformHasChanged):
+            self.dirty = True
+        if change in (QtWidgets.QGraphicsItem.ItemPositionHasChanged,
+                      QtWidgets.QGraphicsItem.ItemScaleHasChanged,
+                      QtWidgets.QGraphicsItem.ItemTransformHasChanged):
+            if self.on_change:
+                self.on_change()
+        return super().itemChange(change, value)
+
+
+class Canvas(QtWidgets.QGraphicsView):
+    """Lienzo con Y hacia arriba y herramientas de dibujo."""
+    sig_mouse = pyqtSignal(float, float)
+    sig_files = pyqtSignal(list)
+    sig_shape = pyqtSignal(str, list)          # tipo, [np.array]
+    sig_text = pyqtSignal(float, float)        # punto donde insertar texto
+    sig_tool_done = pyqtSignal()
+
+    DRAG_TOOLS = ("line", "rect", "ellipse", "polygon")
+
+    def __init__(self, scene):
+        super().__init__(scene)
+        self.setRenderHint(QtGui.QPainter.Antialiasing)
+        self.setDragMode(QtWidgets.QGraphicsView.RubberBandDrag)
+        self.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorUnderMouse)
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        self.setBackgroundBrush(QtGui.QColor("#d9d9d9"))
+        self.setTransform(QtGui.QTransform.fromScale(1.5, -1.5))  # Y hacia arriba
+        self._pan = None
+        self.tool = "select"
+        self.color = "#000000"
+        self.sides = 6
+        self.snap = False
+        self._start = None
+        self._pts = []
+        self._temp = None
+
+    # ── herramientas ──
+    def set_tool(self, tool):
+        self.cancel_drawing()
+        self.tool = tool
+        sel = tool == "select"
+        self.setDragMode(QtWidgets.QGraphicsView.RubberBandDrag if sel
+                         else QtWidgets.QGraphicsView.NoDrag)
+        self.viewport().setCursor(Qt.ArrowCursor if sel else Qt.CrossCursor)
+        if not sel:
+            self.scene().clearSelection()
+
+    def cancel_drawing(self):
+        if self._temp is not None:
+            self.scene().removeItem(self._temp)
+            self._temp = None
+        self._start = None
+        self._pts = []
+
+    def _scene_pt(self, e):
+        p = self.mapToScene(e.pos())
+        x, y = p.x(), p.y()
+        if self.snap:
+            x, y = round(x), round(y)
+        return x, y
+
+    def _constrain(self, x, y, mods):
+        """Shift: cuadrado/círculo o línea a 45°."""
+        if not (mods & Qt.ShiftModifier) or self._start is None:
+            return x, y
+        x0, y0 = self._start
+        dx, dy = x - x0, y - y0
+        if self.tool == "line":
+            ang = round(math.atan2(dy, dx) / (math.pi / 4)) * (math.pi / 4)
+            L = math.hypot(dx, dy)
+            return x0 + L * math.cos(ang), y0 + L * math.sin(ang)
+        m = max(abs(dx), abs(dy))
+        return x0 + math.copysign(m, dx or 1), y0 + math.copysign(m, dy or 1)
+
+    def _show_temp(self, polys):
+        path = QtGui.QPainterPath()
+        for p in polys:
+            path.moveTo(p[0, 0], p[0, 1])
+            for x, y in p[1:]:
+                path.lineTo(x, y)
+        if self._temp is None:
+            pen = QtGui.QPen(QtGui.QColor(self.color if QtGui.QColor(self.color).lightness() > 60
+                                          or not DesignItem.dark else "#e8e8e8"))
+            pen.setCosmetic(True)
+            pen.setWidthF(1.3)
+            pen.setStyle(Qt.DashLine)
+            self._temp = self.scene().addPath(path, pen)
+            self._temp.setZValue(200)
+        else:
+            self._temp.setPath(path)
+
+    def _finish_polyline(self):
+        pts = _clean(np.array(self._pts, dtype=float)) if self._pts else []
+        if len(pts) >= 2:
+            self.sig_shape.emit("polyline", [pts])
+        self.cancel_drawing()
+        self.sig_tool_done.emit()
+
+    # ── eventos ──
+    def wheelEvent(self, e):
+        f = 1.2 if e.angleDelta().y() > 0 else 1 / 1.2
+        self.scale(f, f)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MiddleButton:
+            self._pan = e.pos()
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+            return
+        if self.tool != "select":
+            if e.button() == Qt.RightButton:
+                if self.tool == "polyline":
+                    self._finish_polyline()
+                else:
+                    self.cancel_drawing()
+                return
+            if e.button() != Qt.LeftButton:
+                return
+            x, y = self._scene_pt(e)
+            if self.tool in self.DRAG_TOOLS:
+                self._start = (x, y)
+            elif self.tool == "polyline":
+                if len(self._pts) >= 2 and math.hypot(x - self._pts[0][0], y - self._pts[0][1]) < \
+                        6 / max(self.transform().m11(), 1e-6):
+                    self._pts.append(tuple(self._pts[0]))   # clic en el primer punto: cerrar
+                    self._finish_polyline()
+                    return
+                self._pts.append((x, y))
+            elif self.tool == "text":
+                self.sig_text.emit(x, y)
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._pan is not None:
+            d = e.pos() - self._pan
+            self._pan = e.pos()
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - d.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - d.y())
+            return
+        x, y = self._scene_pt(e)
+        self.sig_mouse.emit(x, y)
+        if self.tool in self.DRAG_TOOLS and self._start is not None:
+            x, y = self._constrain(x, y, e.modifiers())
+            self._show_temp(shape_polys(self.tool, *self._start, x, y, self.sides))
+            return
+        if self.tool == "polyline" and self._pts:
+            self._show_temp([np.array(self._pts + [(x, y)], dtype=float)])
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MiddleButton:
+            self._pan = None
+            self.viewport().setCursor(Qt.ArrowCursor if self.tool == "select" else Qt.CrossCursor)
+            return
+        if self.tool in self.DRAG_TOOLS and self._start is not None and e.button() == Qt.LeftButton:
+            x, y = self._constrain(*self._scene_pt(e), e.modifiers())
+            x0, y0 = self._start
+            big = math.hypot(x - x0, y - y0) > 0.5
+            ok = big if self.tool == "line" else (abs(x - x0) > 0.2 and abs(y - y0) > 0.2)
+            polys = shape_polys(self.tool, x0, y0, x, y, self.sides) if ok else None
+            self.cancel_drawing()
+            if polys:
+                self.sig_shape.emit(self.tool, polys)
+                self.sig_tool_done.emit()
+            return
+        if self.tool != "select":
+            return
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if self.tool == "polyline":
+            self._finish_polyline()
+            return
+        super().mouseDoubleClickEvent(e)
+
+    def keyPressEvent(self, e):
+        if self.tool == "polyline" and e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self._finish_polyline()
+            return
+        if e.key() == Qt.Key_Escape:
+            self.cancel_drawing()
+            if self.tool != "select":
+                self.sig_tool_done.emit()
+            return
+        super().keyPressEvent(e)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e):
+        e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        self.sig_files.emit([u.toLocalFile() for u in e.mimeData().urls()])
+
+
+class TextDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Insertar texto")
+        f = QtWidgets.QFormLayout(self)
+        self.txt = QtWidgets.QPlainTextEdit()
+        self.txt.setPlaceholderText("Escribe el texto (Enter = nueva línea)")
+        self.txt.setFixedHeight(80)
+        self.font = QtWidgets.QFontComboBox()
+        self.height = QtWidgets.QDoubleSpinBox(minimum=1, maximum=500, value=10, decimals=1,
+                                               suffix=" mm")
+        self.height.setToolTip("Altura de las letras mayúsculas")
+        self.bold = QtWidgets.QCheckBox("Negrita")
+        self.italic = QtWidgets.QCheckBox("Cursiva")
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(self.bold); h.addWidget(self.italic)
+        f.addRow("Texto:", self.txt)
+        f.addRow("Fuente:", self.font)
+        f.addRow("Altura:", self.height)
+        f.addRow(h)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
+                                        QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  CALIBRACIÓN
+# ════════════════════════════════════════════════════════════════════════
+def material_test_job(p_from, p_to, p_n, v_from, v_to, v_n, cell, gap, fill, interval,
+                      labels, lbl_power, lbl_speed, unit_label, unit_div):
+    """Cuadrícula de prueba: filas = potencia (abajo→arriba), columnas = velocidad.
+    Velocidades en mm/min. Devuelve una lista de operaciones (job)."""
+    powers = np.linspace(p_from, p_to, p_n) if p_n > 1 else np.array([p_from])
+    speeds = np.linspace(v_from, v_to, v_n) if v_n > 1 else np.array([v_from])
+    th = min(3.0, cell * 0.3)            # altura del texto de etiquetas
+    lm = th * 4.5 if labels else 0.0     # margen izquierdo para etiquetas de potencia
+    job, lbl = [], []
+    for i, p in enumerate(powers):
+        y = i * (cell + gap)
+        for j, v in enumerate(speeds):
+            x = lm + j * (cell + gap)
+            if fill:
+                polys = []
+                ys = np.arange(y + interval / 2, y + cell, interval)
+                for k, yy in enumerate(ys):
+                    xa, xb = (x, x + cell) if k % 2 == 0 else (x + cell, x)
+                    polys.append(np.array([[xa, yy], [xb, yy]]))
+            else:
+                polys = shape_polys("rect", x, y, x + cell, y + cell)
+            job.append(VectorOp(Layer("#ff0000", True, int(round(v)), float(p), 1), polys))
+        if labels:
+            for t in text_to_polys(f"{p:g}%", "Sans Serif", th):
+                lbl.append(t + [0, y + (cell - th) / 2])
+    if labels:
+        top = len(powers) * (cell + gap)
+        for j, v in enumerate(speeds):
+            x = lm + j * (cell + gap)
+            txt = f"{v / unit_div:g}"
+            for t in text_to_polys(txt, "Sans Serif", th):
+                lbl.append(t + [x, top])
+        for t in text_to_polys(unit_label, "Sans Serif", th * 0.8):
+            lbl.append(t + [0, top + th * 1.8])
+        job.insert(0, VectorOp(Layer("#0000ff", True, int(lbl_speed), float(lbl_power), 1),
+                               optimize_order(lbl)))
+    return job
+
+
+class CalibrationDialog(QtWidgets.QDialog):
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("Calibración")
+        self.setMinimumWidth(680)
+        v = QtWidgets.QVBoxLayout(self)
+        tabs = QtWidgets.QTabWidget()
+        tabs.addTab(self._axes_tab(), "Ejes (pasos/mm)")
+        tabs.addTab(self._test_tab(), "Test de material")
+        v.addWidget(tabs)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        bb.button(QtWidgets.QDialogButtonBox.Close).setText("Cerrar")
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self.tabs = tabs
+        self.update_axes()
+        self.update_test_info()
+
+    # ── Ejes ──
+    def _axes_tab(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        info = QtWidgets.QLabel(
+            "1. Marca una línea (o mueve el cabezal) la distancia indicada.\n"
+            "2. Mide con regla o calibrador lo que realmente recorrió.\n"
+            "3. Escribe la medida y aplica el nuevo valor de pasos/mm.")
+        info.setWordWrap(True)
+        v.addWidget(info)
+        self.axes = {}
+        for axis, num in (("X", 100), ("Y", 101)):
+            g = QtWidgets.QGroupBox(f"Eje {axis}  (${num})")
+            f = QtWidgets.QGridLayout(g)
+            cur = QtWidgets.QLabel()
+            dist = QtWidgets.QDoubleSpinBox(minimum=10, maximum=400, value=100, decimals=1, suffix=" mm")
+            meas = QtWidgets.QDoubleSpinBox(minimum=1, maximum=500, value=100, decimals=2, suffix=" mm")
+            new = QtWidgets.QLabel("—")
+            b_mark = QtWidgets.QPushButton("Marcar línea")
+            b_mark.setToolTip("Graba una línea tenue (10 % de potencia) de la distancia indicada "
+                              "desde la posición actual")
+            b_move = QtWidgets.QPushButton("Solo mover")
+            b_apply = QtWidgets.QPushButton(f"Aplicar ${num}")
+            f.addWidget(QtWidgets.QLabel("Valor actual:"), 0, 0); f.addWidget(cur, 0, 1, 1, 2)
+            f.addWidget(QtWidgets.QLabel("Distancia:"), 1, 0); f.addWidget(dist, 1, 1)
+            f.addWidget(b_mark, 1, 2); f.addWidget(b_move, 1, 3)
+            f.addWidget(QtWidgets.QLabel("Medida real:"), 2, 0); f.addWidget(meas, 2, 1)
+            f.addWidget(QtWidgets.QLabel("Nuevo valor:"), 3, 0); f.addWidget(new, 3, 1)
+            f.addWidget(b_apply, 3, 2, 1, 2)
+            self.axes[axis] = dict(num=num, cur=cur, dist=dist, meas=meas, new=new, apply=b_apply)
+            dist.valueChanged.connect(self.update_axes)
+            meas.valueChanged.connect(self.update_axes)
+            b_mark.clicked.connect(lambda _, a=axis: self.mark(a, True))
+            b_move.clicked.connect(lambda _, a=axis: self.mark(a, False))
+            b_apply.clicked.connect(lambda _, a=axis: self.apply(a))
+            v.addWidget(g)
+        b_read = QtWidgets.QPushButton("Leer configuración de la máquina ($$)")
+        b_read.clicked.connect(lambda: (self.main.cmd("$$"), QtCore.QTimer.singleShot(800, self.update_axes)))
+        v.addWidget(b_read)
+        v.addStretch(1)
+        return w
+
+    def _steps(self, num):
+        try:
+            return float(self.main.grbl_settings.get(num, ""))
+        except ValueError:
+            return None
+
+    def update_axes(self):
+        for a in self.axes.values():
+            cur = self._steps(a["num"])
+            a["cur"].setText(f"{cur:.3f} pasos/mm" if cur else "— (conecta la máquina)")
+            if cur and a["meas"].value() > 0:
+                nv = cur * a["dist"].value() / a["meas"].value()
+                a["new"].setText(f"{nv:.3f} pasos/mm")
+                a["value"] = nv
+                a["apply"].setEnabled(self.main.link is not None)
+            else:
+                a["new"].setText("—")
+                a["value"] = None
+                a["apply"].setEnabled(False)
+
+    def mark(self, axis, burn):
+        if self.main.link is None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Conecta la máquina primero.")
+            return
+        d = self.axes[axis]["dist"].value()
+        if burn:
+            S = int(0.10 * self.main.cfg.smax)
+            lines = ["G21", "G91", "M4 S0", f"G1 {axis}{d:.3f} S{S} F1000", "M5 S0", "G90"]
+        else:
+            lines = [f"$J=G91 G21 {axis}{d:.3f} F2000"]
+        self.main.link.send_lines(lines)
+
+    def apply(self, axis):
+        a = self.axes[axis]
+        if not a.get("value"):
+            return
+        r = QtWidgets.QMessageBox.question(
+            self, APP_NAME, f"¿Guardar ${a['num']}={a['value']:.3f} en la máquina?")
+        if r == QtWidgets.QMessageBox.Yes:
+            self.main.cmd(f"${a['num']}={a['value']:.3f}")
+            self.main.cmd("$$")
+            QtCore.QTimer.singleShot(800, self.update_axes)
+
+    # ── Test de material ──
+    def _test_tab(self):
+        w = QtWidgets.QWidget()
+        f = QtWidgets.QGridLayout(w)
+        m = self.main
+        self.t_pfrom = QtWidgets.QDoubleSpinBox(minimum=1, maximum=100, value=20, suffix=" %")
+        self.t_pto = QtWidgets.QDoubleSpinBox(minimum=1, maximum=100, value=100, suffix=" %")
+        self.t_pn = QtWidgets.QSpinBox(minimum=1, maximum=20, value=5)
+        self.t_vfrom = m.make_speed_spin(300)
+        self.t_vto = m.make_speed_spin(3000)
+        self.t_vn = QtWidgets.QSpinBox(minimum=1, maximum=20, value=5)
+        self.t_cell = QtWidgets.QDoubleSpinBox(minimum=3, maximum=50, value=8, suffix=" mm")
+        self.t_gap = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=20, value=2, suffix=" mm")
+        self.t_mode = QtWidgets.QComboBox()
+        self.t_mode.addItems(["Relleno", "Contorno"])
+        self.t_mode.setToolTip("Relleno: prueba de grabado.  Contorno: prueba de corte/marcado.")
+        self.t_int = QtWidgets.QDoubleSpinBox(minimum=0.05, maximum=1, value=0.1, decimals=2,
+                                              singleStep=0.05, suffix=" mm")
+        self.t_labels = QtWidgets.QCheckBox("Sí")
+        self.t_labels.setChecked(True)
+        self.t_lp = QtWidgets.QDoubleSpinBox(minimum=1, maximum=100, value=30, suffix=" %")
+        self.t_lv = m.make_speed_spin(1500)
+        rows = [("Potencia de:", self.t_pfrom, "a:", self.t_pto, "pasos:", self.t_pn),
+                ("Velocidad de:", self.t_vfrom, "a:", self.t_vto, "pasos:", self.t_vn),
+                ("Celda:", self.t_cell, "separación:", self.t_gap, None, None),
+                ("Tipo:", self.t_mode, "intervalo:", self.t_int, None, None),
+                ("Etiquetas:", self.t_labels, "potencia:", self.t_lp, "vel.:", self.t_lv)]
+        for r, row in enumerate(rows):
+            for c in range(0, 6, 2):
+                if row[c] is None:
+                    continue
+                f.addWidget(QtWidgets.QLabel(row[c]), r, c)
+                f.addWidget(row[c + 1], r, c + 1)
+        for c in (1, 3, 5):
+            f.setColumnStretch(c, 1)
+        self.t_info = QtWidgets.QLabel()
+        self.t_info.setWordWrap(True)
+        f.addWidget(self.t_info, len(rows), 0, 1, 6)
+        h = QtWidgets.QHBoxLayout()
+        b_frame = QtWidgets.QPushButton("Encuadrar")
+        b_send = QtWidgets.QPushButton("▶ Grabar en el láser")
+        b_exp = QtWidgets.QPushButton("Exportar G-code")
+        b_frame.clicked.connect(lambda: self.main.frame_custom_job(self.build()))
+        b_send.clicked.connect(lambda: self.main.send_custom_job(self.build(), "Test de material"))
+        b_exp.clicked.connect(lambda: self.main.export_custom_job(self.build()))
+        h.addWidget(b_frame); h.addWidget(b_send); h.addWidget(b_exp)
+        f.addLayout(h, len(rows) + 1, 0, 1, 6)
+        nota = QtWidgets.QLabel("Se graba con la esquina inferior izquierda en la posición actual del "
+                                "cabezal. Filas = potencia, columnas = velocidad.")
+        nota.setWordWrap(True)
+        f.addWidget(nota, len(rows) + 2, 0, 1, 6)
+        f.setRowStretch(len(rows) + 3, 1)
+        for wdg in (self.t_pfrom, self.t_pto, self.t_pn, self.t_vfrom, self.t_vto, self.t_vn,
+                    self.t_cell, self.t_gap, self.t_int, self.t_lp, self.t_lv):
+            wdg.valueChanged.connect(self.update_test_info)
+        self.t_mode.currentIndexChanged.connect(self.update_test_info)
+        self.t_labels.toggled.connect(self.update_test_info)
+        return w
+
+    def build(self):
+        m = self.main
+        return material_test_job(
+            self.t_pfrom.value(), self.t_pto.value(), self.t_pn.value(),
+            m.sp_from_disp(self.t_vfrom.value()), m.sp_from_disp(self.t_vto.value()), self.t_vn.value(),
+            self.t_cell.value(), self.t_gap.value(), self.t_mode.currentIndex() == 0,
+            self.t_int.value(), self.t_labels.isChecked(), self.t_lp.value(),
+            m.sp_from_disp(self.t_lv.value()), f"vel {m.speed_unit}", 60.0 if m.per_sec else 1.0)
+
+    def update_test_info(self):
+        self.t_int.setEnabled(self.t_mode.currentIndex() == 0)
+        job = self.build()
+        mn, mx = job_bounds(job)
+        t = estimate_time(job, self.main.cfg.rapid)
+        self.t_info.setText(f"Tamaño total: {mx[0] - mn[0]:.1f} × {mx[1] - mn[1]:.1f} mm   ·   "
+                            f"Tiempo aprox.: {int(t // 60)} min {int(t % 60)} s")
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  DIÁLOGO DE CONFIGURACIÓN
+# ════════════════════════════════════════════════════════════════════════
+class SettingsDialog(QtWidgets.QDialog):
+    def __init__(self, cfg, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Configuración de la máquina")
+        self.cfg = cfg
+        f = QtWidgets.QFormLayout(self)
+        self.w = QtWidgets.QDoubleSpinBox(maximum=2000, value=cfg.bed_w, suffix=" mm")
+        self.h = QtWidgets.QDoubleSpinBox(maximum=2000, value=cfg.bed_h, suffix=" mm")
+        self.smax = QtWidgets.QSpinBox(maximum=100000, value=cfg.smax)
+        self.rapid = QtWidgets.QSpinBox(maximum=100000, value=cfg.rapid, suffix=" mm/min")
+        self.baud = QtWidgets.QComboBox()
+        self.baud.addItems(["115200", "250000", "57600", "9600"])
+        self.baud.setCurrentText(str(cfg.baud))
+        f.addRow("Ancho de cama (X):", self.w)
+        f.addRow("Alto de cama (Y):", self.h)
+        f.addRow("Potencia máxima S ($30):", self.smax)
+        f.addRow("Velocidad de viaje:", self.rapid)
+        f.addRow("Baudios:", self.baud)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
+                                        QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+    def save(self):
+        self.cfg.set("bed_w", self.w.value())
+        self.cfg.set("bed_h", self.h.value())
+        self.cfg.set("smax", self.smax.value())
+        self.cfg.set("rapid", self.rapid.value())
+        self.cfg.set("baud", int(self.baud.currentText()))
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  VENTANA PRINCIPAL
+# ════════════════════════════════════════════════════════════════════════
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION} — Creality Falcon 5W (GRBL)")
+        self.resize(1350, 850)
+        self.cfg = Config()
+        self.layers = []            # lista ordenada de Layer
+        self.link = None
+        self.status = {"state": "Desconectado", "wpos": [0, 0, 0]}
+        self.grbl_settings = {}
+        self.preview_item = None
+        self._updating = False
+        self._est_timer = QtCore.QTimer(self, singleShot=True, interval=300)
+        self._est_timer.timeout.connect(self.update_estimate)
+        self.speed_unit = self.cfg.speed_unit if self.cfg.speed_unit in ("mm/min", "mm/s") else "mm/min"
+        self.current_color = "#000000"
+
+        self.scene = QtWidgets.QGraphicsScene()
+        self.canvas = Canvas(self.scene)
+        self.setCentralWidget(self.canvas)
+        self.canvas.sig_mouse.connect(
+            lambda x, y: self.lbl_mouse.setText(f"X {x:7.1f}   Y {y:7.1f} mm"))
+        self.canvas.sig_files.connect(self.import_files)
+        self.canvas.sig_shape.connect(self.create_shape)
+        self.canvas.sig_text.connect(self.insert_text)
+        self.canvas.sig_tool_done.connect(lambda: self.set_tool("select"))
+        self.scene.selectionChanged.connect(self.refresh_transform_panel)
+        self.head_item = None
+        self.bed_items = []
+        self.draw_bed()
+
+        self._build_toolbar()
+        self._build_tool_palette()
+        self._build_color_palette()
+        self._build_side_panel()
+        self._build_console()
+        self.set_connected_ui(False)
+        self.lbl_mouse = QtWidgets.QLabel()
+        self.lbl_state = QtWidgets.QLabel("Desconectado")
+        self.statusBar().addWidget(self.lbl_mouse)
+        self.cmb_unit = QtWidgets.QComboBox()
+        self.cmb_unit.addItems(["mm/min", "mm/s"])
+        self.cmb_unit.setCurrentText(self.speed_unit)
+        self.cmb_unit.setToolTip("Unidad de velocidad")
+        self.cmb_unit.currentTextChanged.connect(self.set_speed_unit)
+        self.statusBar().addPermanentWidget(QtWidgets.QLabel("Velocidad en:"))
+        self.statusBar().addPermanentWidget(self.cmb_unit)
+        self.statusBar().addPermanentWidget(self.lbl_state)
+        self.apply_theme(self.cfg.dark)
+
+        QtWidgets.QShortcut(QtGui.QKeySequence.Delete, self, self.delete_selected)
+        QtCore.QTimer.singleShot(0, self.fit_view)
+
+    # ───────────────────────── interfaz ─────────────────────────
+    def _build_toolbar(self):
+        tb = self.addToolBar("Principal")
+        tb.setMovable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        st = self.style()
+        def act(text, slot, icon=None, shortcut=None):
+            a = QtWidgets.QAction(text, self)
+            if icon is not None:
+                a.setIcon(st.standardIcon(icon))
+            if shortcut:
+                a.setShortcut(shortcut)
+            a.triggered.connect(slot)
+            tb.addAction(a)
+            return a
+        act("Abrir", self.open_dialog, QtWidgets.QStyle.SP_DialogOpenButton, "Ctrl+O")
+        act("Exportar G-code", self.export_gcode, QtWidgets.QStyle.SP_DialogSaveButton, "Ctrl+E")
+        tb.addSeparator()
+        act("Duplicar", self.duplicate_selected, None, "Ctrl+D")
+        act("Eliminar", self.delete_selected, QtWidgets.QStyle.SP_TrashIcon)
+        act("Centrar en cama", self.center_selected)
+        tb.addSeparator()
+        self.act_preview = act("Vista previa", self.toggle_preview)
+        self.act_preview.setCheckable(True)
+        act("Ajustar vista", self.fit_view)
+        tb.addSeparator()
+        act("Calibración", self.open_calibration)
+        act("Configuración", self.open_settings)
+        act("Actualizar", self.check_updates)
+        tb.addSeparator()
+        self.act_dark = act("Modo oscuro", lambda on: self.apply_theme(on, save=True))
+        self.act_dark.setCheckable(True)
+
+    def _build_side_panel(self):
+        dock = QtWidgets.QDockWidget("Panel", self)
+        dock.setFeatures(QtWidgets.QDockWidget.NoDockWidgetFeatures)
+        tabs = QtWidgets.QTabWidget()
+        tabs.addTab(self._build_layers_tab(), "Diseño y capas")
+        tabs.addTab(self._build_laser_tab(), "Láser")
+        dock.setWidget(tabs)
+        dock.setMinimumWidth(400)
+        self.addDockWidget(Qt.RightDockWidgetArea, dock)
+
+    def _build_layers_tab(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+
+        # Transformación del objeto seleccionado
+        g = QtWidgets.QGroupBox("Objeto seleccionado")
+        f = QtWidgets.QGridLayout(g)
+        self.sp_x = QtWidgets.QDoubleSpinBox(minimum=-2000, maximum=2000, decimals=2, suffix=" mm")
+        self.sp_y = QtWidgets.QDoubleSpinBox(minimum=-2000, maximum=2000, decimals=2, suffix=" mm")
+        self.sp_w = QtWidgets.QDoubleSpinBox(minimum=0.1, maximum=5000, decimals=2, suffix=" mm")
+        self.sp_h = QtWidgets.QDoubleSpinBox(minimum=0.1, maximum=5000, decimals=2, suffix=" mm")
+        self.chk_lock = QtWidgets.QCheckBox("Mantener proporción")
+        self.chk_lock.setChecked(True)
+        self.chk_lock.setToolTip("Activado: al cambiar ancho o alto, el otro se ajusta solo.\n"
+                                 "Desactivado: ancho y alto se escalan por separado.")
+        f.addWidget(QtWidgets.QLabel("X:"), 0, 0); f.addWidget(self.sp_x, 0, 1)
+        f.addWidget(QtWidgets.QLabel("Y:"), 0, 2); f.addWidget(self.sp_y, 0, 3)
+        f.addWidget(QtWidgets.QLabel("Ancho:"), 1, 0); f.addWidget(self.sp_w, 1, 1)
+        f.addWidget(QtWidgets.QLabel("Alto:"), 1, 2); f.addWidget(self.sp_h, 1, 3)
+        f.addWidget(self.chk_lock, 2, 0, 1, 2)
+        self.sp_pct = QtWidgets.QDoubleSpinBox(minimum=1, maximum=10000, value=100, decimals=1,
+                                               suffix=" %")
+        self.sp_pct.setToolTip("Escalar todo el objeto por un porcentaje (siempre proporcional)")
+        b_pct = QtWidgets.QPushButton("Escalar %")
+        b_pct.clicked.connect(self.scale_percent)
+        f.addWidget(self.sp_pct, 2, 2)
+        f.addWidget(b_pct, 2, 3)
+        b_rot = QtWidgets.QPushButton("Rotar 90°")
+        b_rot.clicked.connect(self.rotate_selected)
+        f.addWidget(b_rot, 3, 0, 1, 2)
+        self.lbl_obj = QtWidgets.QLabel("—")
+        f.addWidget(self.lbl_obj, 3, 2, 1, 2)
+        for sp in (self.sp_x, self.sp_y, self.sp_w, self.sp_h):
+            sp.editingFinished.connect(self.apply_transform_panel)
+        g.setEnabled(False)
+        self.grp_obj = g
+        v.addWidget(g)
+        v.addWidget(self._build_image_group())
+
+        # Tabla de capas
+        g2 = QtWidgets.QGroupBox("Capas (se ejecutan de arriba hacia abajo)")
+        v2 = QtWidgets.QVBoxLayout(g2)
+        self.tbl = QtWidgets.QTableWidget(0, 5)
+        self.tbl.setHorizontalHeaderLabels(["Color", "Activa", "Velocidad", "Potencia %", "Pasadas"])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.tbl.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        v2.addWidget(self.tbl)
+        h = QtWidgets.QHBoxLayout()
+        bu = QtWidgets.QPushButton("▲ Subir")
+        bd = QtWidgets.QPushButton("▼ Bajar")
+        bu.clicked.connect(lambda: self.move_layer(-1))
+        bd.clicked.connect(lambda: self.move_layer(1))
+        h.addWidget(bu); h.addWidget(bd)
+        v2.addLayout(h)
+        tip = QtWidgets.QLabel(
+            "Las imágenes se graban antes que las capas vectoriales. "
+            "Consejo: graba/marca primero y corta al final. Haz una prueba en un retazo "
+            "del material antes de cortar la pieza real.")
+        tip.setWordWrap(True)
+        tip.setEnabled(False)
+        v2.addWidget(tip)
+        v.addWidget(g2, 1)
+
+        self.lbl_est = QtWidgets.QLabel("Tiempo estimado: —")
+        v.addWidget(self.lbl_est)
+        return w
+
+    def _build_image_group(self):
+        g = QtWidgets.QGroupBox("Grabado de imagen")
+        f = QtWidgets.QGridLayout(g)
+        self.img_enabled = QtWidgets.QCheckBox("Activa")
+        self.img_mode = QtWidgets.QComboBox()
+        for k, t in IMAGE_MODES:
+            self.img_mode.addItem(t, k)
+        self.img_speed = self.make_speed_spin(3000)
+        self.img_pmax = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100, decimals=1, suffix=" %")
+        self.img_pmin = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100, decimals=1, suffix=" %")
+        self.img_interval = QtWidgets.QDoubleSpinBox(minimum=0.03, maximum=1.0, decimals=3,
+                                                     singleStep=0.01, suffix=" mm")
+        self.img_passes = QtWidgets.QSpinBox(minimum=1, maximum=20)
+        self.img_bright = QtWidgets.QSpinBox(minimum=-100, maximum=100, suffix=" %")
+        self.img_contrast = QtWidgets.QSpinBox(minimum=-100, maximum=100, suffix=" %")
+        self.img_threshold = QtWidgets.QSpinBox(minimum=1, maximum=254)
+        self.img_invert = QtWidgets.QCheckBox("Invertir")
+        self.img_bidir = QtWidgets.QCheckBox("Bidireccional")
+        self.img_overscan = QtWidgets.QDoubleSpinBox(minimum=0, maximum=20, decimals=1, suffix=" mm")
+        self.lbl_dpi = QtWidgets.QLabel()
+        self.img_interval.setToolTip("Distancia entre líneas. 0.1 mm (≈254 DPI) va bien con la Falcon 5W.")
+        self.img_overscan.setToolTip("Distancia extra a cada lado de la línea para acelerar y frenar. "
+                                     "Deja ese espacio libre a los lados del trabajo.")
+        rows = [("Modo:", self.img_mode, None, None),
+                ("Velocidad:", self.img_speed, "Pasadas:", self.img_passes),
+                ("Potencia máx.:", self.img_pmax, "Potencia mín.:", self.img_pmin),
+                ("Intervalo:", self.img_interval, "", self.lbl_dpi),
+                ("Brillo:", self.img_bright, "Contraste:", self.img_contrast),
+                ("Umbral:", self.img_threshold, "Overscan:", self.img_overscan)]
+        for r, (l1, w1, l2, w2) in enumerate(rows):
+            f.addWidget(QtWidgets.QLabel(l1), r, 0)
+            if w2 is None:
+                f.addWidget(w1, r, 1, 1, 3)
+            else:
+                f.addWidget(w1, r, 1)
+                f.addWidget(QtWidgets.QLabel(l2), r, 2)
+                f.addWidget(w2, r, 3)
+        h = QtWidgets.QHBoxLayout()
+        for cb in (self.img_enabled, self.img_invert, self.img_bidir):
+            h.addWidget(cb)
+        f.addLayout(h, len(rows), 0, 1, 4)
+        for w in (self.img_speed, self.img_pmax, self.img_pmin, self.img_interval, self.img_passes,
+                  self.img_bright, self.img_contrast, self.img_threshold, self.img_overscan):
+            w.valueChanged.connect(self.on_image_settings_changed)
+        for w in (self.img_enabled, self.img_invert, self.img_bidir):
+            w.toggled.connect(self.on_image_settings_changed)
+        self.img_mode.currentIndexChanged.connect(self.on_image_settings_changed)
+        self._img_timer = QtCore.QTimer(self, singleShot=True, interval=250)
+        self._img_timer.timeout.connect(self.refresh_dirty_images)
+        self._updating_img = False
+        g.setVisible(False)
+        self.grp_img = g
+        return g
+
+    def refresh_image_panel(self):
+        sel = self.selected_items()
+        img = sel[0] if len(sel) == 1 and isinstance(sel[0], ImageItem) else None
+        self.grp_img.setVisible(img is not None)
+        if img is None:
+            return
+        s = img.settings
+        self._updating_img = True
+        self.img_enabled.setChecked(s.enabled)
+        self.img_mode.setCurrentIndex([k for k, _ in IMAGE_MODES].index(s.mode))
+        self.img_speed.setValue(self.sp_to_disp(s.speed))
+        self.img_pmax.setValue(s.pmax)
+        self.img_pmin.setValue(s.pmin)
+        self.img_interval.setValue(s.interval)
+        self.img_passes.setValue(s.passes)
+        self.img_bright.setValue(s.brightness)
+        self.img_contrast.setValue(s.contrast)
+        self.img_threshold.setValue(s.threshold)
+        self.img_invert.setChecked(s.invert)
+        self.img_bidir.setChecked(s.bidir)
+        self.img_overscan.setValue(s.overscan)
+        self._updating_img = False
+        self._update_image_widgets()
+
+    def _update_image_widgets(self):
+        mode = self.img_mode.currentData()
+        self.img_pmin.setEnabled(mode == "gris")
+        self.img_threshold.setEnabled(mode == "umbral")
+        self.lbl_dpi.setText(f"≈ {25.4 / self.img_interval.value():.0f} DPI")
+
+    def on_image_settings_changed(self, *args):
+        self._update_image_widgets()
+        if self._updating_img:
+            return
+        sel = self.selected_items()
+        if len(sel) != 1 or not isinstance(sel[0], ImageItem):
+            return
+        s = sel[0].settings
+        s.enabled = self.img_enabled.isChecked()
+        s.mode = self.img_mode.currentData()
+        s.speed = self.sp_from_disp(self.img_speed.value())
+        s.pmax = self.img_pmax.value()
+        s.pmin = self.img_pmin.value()
+        s.interval = self.img_interval.value()
+        s.passes = self.img_passes.value()
+        s.brightness = self.img_bright.value()
+        s.contrast = self.img_contrast.value()
+        s.threshold = self.img_threshold.value()
+        s.invert = self.img_invert.isChecked()
+        s.bidir = self.img_bidir.isChecked()
+        s.overscan = self.img_overscan.value()
+        sel[0].dirty = True
+        self._img_timer.start()
+
+    def refresh_dirty_images(self):
+        for it in self.image_items():
+            if it.dirty:
+                it.refresh()
+        self.update_estimate()
+
+    def _build_laser_tab(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+
+        # Conexión
+        g = QtWidgets.QGroupBox("Conexión")
+        h = QtWidgets.QHBoxLayout(g)
+        self.cmb_port = QtWidgets.QComboBox()
+        self.cmb_port.setMinimumWidth(150)
+        b_ref = QtWidgets.QPushButton("↻")
+        b_ref.setFixedWidth(32)
+        b_ref.clicked.connect(self.refresh_ports)
+        self.btn_conn = QtWidgets.QPushButton("Conectar")
+        self.btn_conn.clicked.connect(self.toggle_connection)
+        h.addWidget(self.cmb_port, 1); h.addWidget(b_ref); h.addWidget(self.btn_conn)
+        v.addWidget(g)
+        self.refresh_ports()
+
+        # Estado
+        g = QtWidgets.QGroupBox("Estado")
+        f = QtWidgets.QFormLayout(g)
+        self.lbl_grbl = QtWidgets.QLabel("—")
+        self.lbl_pos = QtWidgets.QLabel("—")
+        f.addRow("Estado:", self.lbl_grbl)
+        f.addRow("Posición (trabajo):", self.lbl_pos)
+        v.addWidget(g)
+
+        # Jog
+        g = QtWidgets.QGroupBox("Mover cabezal")
+        grid = QtWidgets.QGridLayout(g)
+        self.cmb_step = QtWidgets.QComboBox()
+        self.cmb_step.addItems(["0.1", "1", "5", "10", "50", "100"])
+        self.cmb_step.setCurrentText("10")
+        self.sp_jogf = self.make_speed_spin(3000)
+        def jb(t, dx, dy):
+            b = QtWidgets.QPushButton(t)
+            b.setFixedSize(52, 40)
+            b.clicked.connect(lambda: self.jog(dx, dy))
+            return b
+        grid.addWidget(jb("▲ Y+", 0, 1), 0, 1)
+        grid.addWidget(jb("◀ X-", -1, 0), 1, 0)
+        grid.addWidget(jb("X+ ▶", 1, 0), 1, 2)
+        grid.addWidget(jb("▼ Y-", 0, -1), 2, 1)
+        b_stopjog = QtWidgets.QPushButton("■")
+        b_stopjog.setFixedSize(52, 40)
+        b_stopjog.setToolTip("Cancelar movimiento")
+        b_stopjog.clicked.connect(lambda: self.link and self.link.realtime(b"\x85"))
+        grid.addWidget(b_stopjog, 1, 1)
+        grid.addWidget(QtWidgets.QLabel("Paso (mm):"), 0, 3)
+        grid.addWidget(self.cmb_step, 0, 4)
+        grid.addWidget(QtWidgets.QLabel("Velocidad:"), 1, 3)
+        grid.addWidget(self.sp_jogf, 1, 4)
+        v.addWidget(g)
+
+        g = QtWidgets.QGroupBox("Máquina")
+        grid = QtWidgets.QGridLayout(g)
+        def mb(t, slot, tip=""):
+            b = QtWidgets.QPushButton(t)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            return b
+        grid.addWidget(mb("Fijar origen aquí", lambda: self.cmd("G10 L20 P1 X0 Y0"),
+                          "La posición actual pasa a ser X0 Y0 de trabajo"), 0, 0)
+        grid.addWidget(mb("Ir a origen", lambda: self.cmd("G90 G0 X0 Y0")), 0, 1)
+        grid.addWidget(mb("Home ($H)", lambda: self.cmd("$H"),
+                          "Solo si tu máquina tiene finales de carrera"), 1, 0)
+        grid.addWidget(mb("Desbloquear ($X)", lambda: self.cmd("$X")), 1, 1)
+        v.addWidget(g)
+
+        # Trabajo
+        g = QtWidgets.QGroupBox("Trabajo")
+        vv = QtWidgets.QVBoxLayout(g)
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(QtWidgets.QLabel("Iniciar desde:"))
+        self.cmb_start = QtWidgets.QComboBox()
+        self.cmb_start.addItems(["Posición actual (esquina inf. izq.)",
+                                 "Coordenadas absolutas (como en la cama)"])
+        h.addWidget(self.cmb_start, 1)
+        vv.addLayout(h)
+        h = QtWidgets.QHBoxLayout()
+        self.btn_frame = QtWidgets.QPushButton("Encuadrar")
+        self.btn_frame.setToolTip("Recorre el contorno del trabajo con el láser apagado")
+        self.btn_frame.clicked.connect(self.frame_job)
+        self.btn_start = QtWidgets.QPushButton("▶ Iniciar")
+        self.btn_start.setStyleSheet("font-weight:bold;")
+        self.btn_start.clicked.connect(self.start_job)
+        self.btn_pause = QtWidgets.QPushButton("❚❚ Pausar")
+        self.btn_pause.setCheckable(True)
+        self.btn_pause.toggled.connect(self.toggle_pause)
+        h.addWidget(self.btn_frame); h.addWidget(self.btn_start); h.addWidget(self.btn_pause)
+        vv.addLayout(h)
+        self.btn_stop = QtWidgets.QPushButton("⬛  DETENER")
+        self.btn_stop.setMinimumHeight(48)
+        self.btn_stop.setStyleSheet("background:#c62828;color:white;font-size:16px;font-weight:bold;")
+        self.btn_stop.clicked.connect(self.stop_job)
+        vv.addWidget(self.btn_stop)
+        self.progress = QtWidgets.QProgressBar()
+        vv.addWidget(self.progress)
+        v.addWidget(g)
+        v.addStretch(1)
+        return w
+
+    def _build_console(self):
+        dock = QtWidgets.QDockWidget("Consola", self)
+        dock.setFeatures(QtWidgets.QDockWidget.DockWidgetClosable)
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        v.setContentsMargins(4, 4, 4, 4)
+        self.console = QtWidgets.QPlainTextEdit(readOnly=True)
+        self.console.setMaximumBlockCount(3000)
+        self.console.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+        self.cmd_edit = QtWidgets.QLineEdit()
+        self.cmd_edit.setPlaceholderText("Comando GRBL ($$, $I, G0 X10 ...) y Enter")
+        self.cmd_edit.returnPressed.connect(self.send_console)
+        v.addWidget(self.console)
+        v.addWidget(self.cmd_edit)
+        dock.setWidget(w)
+        self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+        dock.setMaximumHeight(220)
+
+    def log(self, text):
+        self.console.appendPlainText(text)
+
+    # ───────────────────────── unidades de velocidad ─────────────────────────
+    @property
+    def per_sec(self):
+        return self.speed_unit == "mm/s"
+
+    def sp_to_disp(self, v_mm_min):
+        return v_mm_min / 60.0 if self.per_sec else float(v_mm_min)
+
+    def sp_from_disp(self, v):
+        return int(round(v * 60)) if self.per_sec else int(round(v))
+
+    def _config_speed_spin(self, sp, v_mm_min):
+        sp.blockSignals(True)
+        if self.per_sec:
+            sp.setDecimals(1); sp.setRange(0.2, 400); sp.setSingleStep(1); sp.setSuffix(" mm/s")
+        else:
+            sp.setDecimals(0); sp.setRange(10, 24000); sp.setSingleStep(100); sp.setSuffix(" mm/min")
+        sp.setValue(self.sp_to_disp(v_mm_min))
+        sp.blockSignals(False)
+
+    def make_speed_spin(self, v_mm_min):
+        sp = QtWidgets.QDoubleSpinBox()
+        sp.setMinimumWidth(115)
+        self._config_speed_spin(sp, v_mm_min)
+        return sp
+
+    def set_speed_unit(self, unit):
+        jog = self.sp_from_disp(self.sp_jogf.value())
+        self.speed_unit = unit
+        self.cfg.set("speed_unit", unit)
+        self._config_speed_spin(self.sp_jogf, jog)
+        self.rebuild_layer_table()
+        sel = self.selected_items()
+        img = sel[0] if len(sel) == 1 and isinstance(sel[0], ImageItem) else None
+        self._config_speed_spin(self.img_speed, img.settings.speed if img else 3000)
+        self.log(f"Velocidades en {unit}.")
+
+    # ───────────────────────── tema ─────────────────────────
+    def theme(self):
+        if getattr(self, "dark", False):
+            return dict(canvas="#1b1b1b", bed="#2a2a2a", minor="#333333", major="#4a4a4a",
+                        border="#8a8a8a")
+        return dict(canvas="#d9d9d9", bed="#ffffff", minor="#eeeeee", major="#bdbdbd",
+                    border="#616161")
+
+    def apply_theme(self, dark, save=False):
+        app = QtWidgets.QApplication.instance()
+        self.dark = bool(dark)
+        DesignItem.dark = self.dark
+        app.setStyle("Fusion")
+        if self.dark:
+            p = QtGui.QPalette()
+            c = QtGui.QColor
+            p.setColor(QtGui.QPalette.Window, c("#2d2d30"))
+            p.setColor(QtGui.QPalette.WindowText, c("#e6e6e6"))
+            p.setColor(QtGui.QPalette.Base, c("#1e1e1e"))
+            p.setColor(QtGui.QPalette.AlternateBase, c("#2a2a2a"))
+            p.setColor(QtGui.QPalette.ToolTipBase, c("#3c3c3c"))
+            p.setColor(QtGui.QPalette.ToolTipText, c("#e6e6e6"))
+            p.setColor(QtGui.QPalette.Text, c("#e6e6e6"))
+            p.setColor(QtGui.QPalette.Button, c("#3a3a3d"))
+            p.setColor(QtGui.QPalette.ButtonText, c("#e6e6e6"))
+            p.setColor(QtGui.QPalette.BrightText, c("#ff5252"))
+            p.setColor(QtGui.QPalette.Link, c("#4fa3ff"))
+            p.setColor(QtGui.QPalette.Highlight, c("#2f6fb7"))
+            p.setColor(QtGui.QPalette.HighlightedText, c("#ffffff"))
+            for role in (QtGui.QPalette.Text, QtGui.QPalette.ButtonText, QtGui.QPalette.WindowText):
+                p.setColor(QtGui.QPalette.Disabled, role, c("#7a7a7a"))
+            app.setPalette(p)
+        else:
+            app.setPalette(app.style().standardPalette())
+        self.canvas.setBackgroundBrush(QtGui.QColor(self.theme()["canvas"]))
+        self.draw_bed()
+        for it in self.all_items():
+            it.update()
+        self.act_dark.blockSignals(True)
+        self.act_dark.setChecked(self.dark)
+        self.act_dark.blockSignals(False)
+        self._update_color_buttons()
+        if save:
+            self.cfg.set("dark", "true" if self.dark else "false")
+
+    # ───────────────────────── herramientas de dibujo ─────────────────────────
+    TOOLS = [("select", "↖", "Seleccionar / mover", "V"),
+             ("line", "╱", "Línea  (Shift = ángulos de 45°)", "L"),
+             ("polyline", "⌇", "Polilínea: clic para cada punto; doble clic, Enter o clic derecho "
+                               "para terminar; clic en el primer punto para cerrar", "P"),
+             ("rect", "▭", "Rectángulo  (Shift = cuadrado)", "R"),
+             ("ellipse", "◯", "Elipse  (Shift = círculo)", "E"),
+             ("polygon", "⬡", "Polígono regular  (Shift = proporcional)", "G"),
+             ("text", "T", "Texto: clic donde va el texto", "T")]
+
+    def _build_tool_palette(self):
+        tb = QtWidgets.QToolBar("Herramientas", self)
+        tb.setMovable(False)
+        tb.setOrientation(Qt.Vertical)
+        tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        f = tb.font()
+        f.setPointSize(f.pointSize() + 5)
+        tb.setFont(f)
+        self.tool_group = QtWidgets.QActionGroup(self)
+        self.tool_actions = {}
+        for key, glyph, tip, sc in self.TOOLS:
+            a = QtWidgets.QAction(glyph, self)
+            a.setToolTip(f"{tip}   [{sc}]")
+            a.setShortcut(sc)
+            a.setCheckable(True)
+            a.triggered.connect(lambda _, k=key: self.set_tool(k))
+            self.tool_group.addAction(a)
+            tb.addAction(a)
+            self.tool_actions[key] = a
+        self.tool_actions["select"].setChecked(True)
+        tb.addSeparator()
+        lab = QtWidgets.QLabel("Lados")
+        lab.setAlignment(Qt.AlignCenter)
+        tb.addWidget(lab)
+        self.sp_sides = QtWidgets.QSpinBox(minimum=3, maximum=60, value=6)
+        self.sp_sides.setToolTip("Lados del polígono")
+        self.sp_sides.valueChanged.connect(lambda v: setattr(self.canvas, "sides", v))
+        tb.addWidget(self.sp_sides)
+        self.chk_snap = QtWidgets.QCheckBox("Imán\n1 mm")
+        self.chk_snap.setToolTip("Ajustar los puntos a la cuadrícula de 1 mm")
+        self.chk_snap.toggled.connect(lambda v: setattr(self.canvas, "snap", v))
+        tb.addWidget(self.chk_snap)
+        self.addToolBar(Qt.LeftToolBarArea, tb)
+
+    def set_tool(self, key):
+        self.canvas.set_tool(key)
+        self.tool_actions[key].setChecked(True)
+        self.canvas.setFocus()
+
+    PALETTE = ["#000000", "#ff0000", "#0000ff", "#00a000", "#ff8000", "#a000ff",
+               "#00a0a0", "#ff00ff", "#808000", "#804000", "#808080", "#ff6699"]
+
+    def _build_color_palette(self):
+        tb = QtWidgets.QToolBar("Colores", self)
+        tb.setMovable(False)
+        tb.addWidget(QtWidgets.QLabel("  Color / capa: "))
+        self.color_buttons = {}
+        for c in self.PALETTE:
+            b = QtWidgets.QToolButton()
+            b.setFixedSize(26, 22)
+            b.setToolTip(f"{c}\nClic: color para dibujar y aplicar a lo seleccionado")
+            b.clicked.connect(lambda _, col=c: self.pick_color(col))
+            tb.addWidget(b)
+            self.color_buttons[c] = b
+        self.addToolBar(Qt.BottomToolBarArea, tb)
+        self._update_color_buttons()
+
+    def _update_color_buttons(self):
+        if not hasattr(self, "color_buttons"):
+            return
+        sel_border = "#ffffff" if getattr(self, "dark", False) else "#000000"
+        for c, b in self.color_buttons.items():
+            on = c == self.current_color
+            b.setStyleSheet(f"background:{c}; border:{3 if on else 1}px solid "
+                            f"{sel_border if on else '#888'}; border-radius:3px;")
+
+    def pick_color(self, color):
+        self.current_color = color
+        self.canvas.color = color
+        self._update_color_buttons()
+        sel = [i for i in self.selected_items() if isinstance(i, DesignItem)]
+        for it in sel:
+            polys = [p for ps in it.layers.values() for p in ps]
+            it.set_layers({color: polys})
+            it.hidden_colors.clear()
+        if sel:
+            self.sync_layers()
+
+    def _add_vector_item(self, name, polys_abs):
+        allp = np.vstack(polys_abs)
+        mn = allp.min(axis=0)
+        item = DesignItem(name, {self.current_color: [p - mn for p in polys_abs]})
+        item.on_change = self.on_items_changed
+        self.scene.addItem(item)
+        item.setPos(mn[0], mn[1])
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self.sync_layers()
+        return item
+
+    def create_shape(self, kind, polys):
+        names = dict(line="Línea", polyline="Polilínea", rect="Rectángulo", ellipse="Elipse",
+                     polygon="Polígono")
+        self._add_vector_item(names.get(kind, kind), polys)
+
+    def insert_text(self, x, y):
+        d = TextDialog(self)
+        if d.exec_():
+            text = d.txt.toPlainText().strip("\n")
+            if text.strip():
+                polys = text_to_polys(text, d.font.currentFont().family(), d.height.value(),
+                                      d.bold.isChecked(), d.italic.isChecked())
+                if polys:
+                    allp = np.vstack(polys)
+                    # el clic marca la esquina inferior izquierda del texto
+                    polys = [p - allp.min(axis=0) + [x, y] for p in polys]
+                    self._add_vector_item(f"Texto: {text.splitlines()[0][:20]}", polys)
+        self.set_tool("select")
+
+    def check_updates(self):
+        """Actualiza el programa con 'git pull' si se instaló clonando el repositorio."""
+        import subprocess
+        d = os.path.dirname(os.path.abspath(__file__))
+        if not os.path.isdir(os.path.join(d, ".git")):
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, "Esta copia no se instaló desde git, así que no se puede "
+                "actualizar automáticamente.\nInstálala con 'git clone' (ver LEEME.md).")
+            return
+
+        def git(*args):
+            return subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=60)
+        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            r = git("fetch")
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip() or "git fetch falló")
+            behind = git("rev-list", "--count", "HEAD..@{u}").stdout.strip()
+        except Exception as e:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo consultar el repositorio:\n{e}")
+            return
+        QtWidgets.QApplication.restoreOverrideCursor()
+        if behind in ("", "0"):
+            QtWidgets.QMessageBox.information(self, APP_NAME,
+                                              f"Ya tienes la última versión ({APP_VERSION}).")
+            return
+        log = git("log", "--oneline", "HEAD..@{u}").stdout.strip()
+        r = QtWidgets.QMessageBox.question(
+            self, APP_NAME, f"Hay {behind} cambio(s) nuevo(s):\n\n{log[:1500]}\n\n¿Actualizar ahora?")
+        if r != QtWidgets.QMessageBox.Yes:
+            return
+        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            p = git("pull", "--ff-only")
+            ok = p.returncode == 0
+            msg = p.stdout + p.stderr
+            if ok:
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r",
+                                os.path.join(d, "requirements.txt")], timeout=600)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if ok:
+            QtWidgets.QMessageBox.information(self, APP_NAME,
+                                              "Actualizado. Cierra y vuelve a abrir LaserPy.")
+        else:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo actualizar:\n{msg}")
+
+    def open_calibration(self):
+        if getattr(self, "_calib", None) is not None:
+            self._calib.close()
+            self._calib.deleteLater()
+        self._calib = CalibrationDialog(self)   # se recrea para tomar la unidad de velocidad actual
+        self._calib.show()
+        self._calib.raise_()
+
+    # ───────────────────────── cama / vista ─────────────────────────
+    def draw_bed(self):
+        for it in self.bed_items:
+            self.scene.removeItem(it)
+        self.bed_items = []
+        W, H = self.cfg.bed_w, self.cfg.bed_h
+        th = self.theme()
+        bed = self.scene.addRect(0, 0, W, H, QtGui.QPen(Qt.NoPen), QtGui.QBrush(QtGui.QColor(th["bed"])))
+        bed.setZValue(-20)
+        self.bed_items.append(bed)
+        for x in range(0, int(W) + 1, 10):
+            pen = QtGui.QPen(QtGui.QColor(th["major"] if x % 50 == 0 else th["minor"]))
+            pen.setCosmetic(True)
+            ln = self.scene.addLine(x, 0, x, H, pen)
+            ln.setZValue(-19)
+            self.bed_items.append(ln)
+        for y in range(0, int(H) + 1, 10):
+            pen = QtGui.QPen(QtGui.QColor(th["major"] if y % 50 == 0 else th["minor"]))
+            pen.setCosmetic(True)
+            ln = self.scene.addLine(0, y, W, y, pen)
+            ln.setZValue(-19)
+            self.bed_items.append(ln)
+        border = QtGui.QPen(QtGui.QColor(th["border"]))
+        border.setCosmetic(True)
+        r = self.scene.addRect(0, 0, W, H, border)
+        r.setZValue(-18)
+        self.bed_items.append(r)
+        self.scene.setSceneRect(-60, -60, W + 120, H + 120)
+        # marcador del cabezal
+        if self.head_item is None:
+            pen = QtGui.QPen(QtGui.QColor("#e53935"))
+            pen.setCosmetic(True)
+            pen.setWidth(2)
+            path = QtGui.QPainterPath()
+            path.moveTo(-6, 0); path.lineTo(6, 0)
+            path.moveTo(0, -6); path.lineTo(0, 6)
+            path.addEllipse(QtCore.QPointF(0, 0), 3, 3)
+            self.head_item = self.scene.addPath(path, pen)
+            self.head_item.setZValue(100)
+            self.head_item.setVisible(False)
+
+    def fit_view(self):
+        self.canvas.fitInView(QtCore.QRectF(-10, -10, self.cfg.bed_w + 20, self.cfg.bed_h + 20),
+                              Qt.KeepAspectRatio)
+
+    def open_settings(self):
+        d = SettingsDialog(self.cfg, self)
+        if d.exec_():
+            d.save()
+            self.draw_bed()
+            self.fit_view()
+            self.update_estimate()
+
+    # ───────────────────────── diseño ─────────────────────────
+    def design_items(self):
+        return [i for i in self.scene.items() if isinstance(i, DesignItem)]
+
+    def image_items(self):
+        return [i for i in self.scene.items() if isinstance(i, ImageItem)]
+
+    def all_items(self):
+        return [i for i in self.scene.items() if isinstance(i, (DesignItem, ImageItem))]
+
+    def selected_items(self):
+        try:
+            return [i for i in self.scene.selectedItems() if isinstance(i, (DesignItem, ImageItem))]
+        except RuntimeError:   # la escena ya se destruyó (cierre del programa)
+            return []
+
+    def open_dialog(self):
+        files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Abrir diseño", "",
+            "Diseños e imágenes (*.svg *.dxf *.pdf *.ai *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp);;"
+            "Vectores (*.svg *.dxf *.pdf *.ai);;Imágenes (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)")
+        if files:
+            self.import_files(files)
+
+    def import_files(self, files):
+        for path in files:
+            if path.lower().endswith(IMAGE_EXTS):
+                self.import_image(path)
+                continue
+            page = 0
+            if path.lower().endswith((".pdf", ".ai")):
+                try:
+                    n = pdf_page_count(path)
+                except Exception:
+                    n = 1
+                if n > 1:
+                    page, ok = QtWidgets.QInputDialog.getInt(
+                        self, "PDF con varias páginas",
+                        f"{os.path.basename(path)} tiene {n} páginas.\n¿Cuál importar?", 1, 1, n)
+                    if not ok:
+                        continue
+                    page -= 1
+            try:
+                layers = load_file(path, page)
+            except Exception as e:
+                QtWidgets.QMessageBox.warning(self, "No se pudo importar",
+                                              f"{os.path.basename(path)}:\n{e}")
+                continue
+            item = DesignItem(os.path.basename(path), layers)
+            item.on_change = self.on_items_changed
+            self.scene.addItem(item)
+            # colocar en la esquina inferior izquierda con un pequeño margen
+            item.setPos(10, 10)
+            self.scene.clearSelection()
+            item.setSelected(True)
+            n = sum(len(p) for p in layers.values())
+            r = item.scene_rect()
+            self.log(f"Importado {item.name}: {n} trazos, {len(layers)} colores, "
+                     f"{r.width():.1f} × {r.height():.1f} mm")
+        self.sync_layers()
+
+    def import_image(self, path, settings=None):
+        try:
+            gray, w_mm = load_image(path)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "No se pudo abrir la imagen",
+                                          f"{os.path.basename(path)}:\n{e}")
+            return
+        item = ImageItem(os.path.basename(path), gray, w_mm, settings)
+        item.on_change = self.on_items_changed
+        self.scene.addItem(item)
+        item.setPos(10, 10)
+        self.scene.clearSelection()
+        item.setSelected(True)
+        r = item.scene_rect()
+        self.log(f"Imagen {item.name}: {gray.width}×{gray.height} px → "
+                 f"{r.width():.1f} × {r.height():.1f} mm")
+        self.on_items_changed()
+
+    def sync_layers(self):
+        used = []
+        for it in self.design_items():
+            for c in it.layers:
+                if c not in used:
+                    used.append(c)
+        known = {l.color: l for l in self.layers}
+        new = [l for l in self.layers if l.color in used]
+        for c in used:
+            if c not in known:
+                new.append(Layer(c))
+        self.layers = new
+        self.rebuild_layer_table()
+        self.on_items_changed()
+
+    def rebuild_layer_table(self):
+        for r in range(self.tbl.rowCount()):
+            for c in range(self.tbl.columnCount()):
+                wdg = self.tbl.cellWidget(r, c)
+                if wdg is not None:
+                    wdg.hide()
+        self.tbl.setRowCount(0)
+        self.tbl.setRowCount(len(self.layers))
+        for r, lay in enumerate(self.layers):
+            sw = QtWidgets.QTableWidgetItem(lay.color)
+            sw.setBackground(QtGui.QColor(lay.color))
+            sw.setForeground(QtGui.QColor("white" if QtGui.QColor(lay.color).lightness() < 128 else "black"))
+            sw.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.tbl.setItem(r, 0, sw)
+            cb = QtWidgets.QCheckBox()
+            cb.setChecked(lay.enabled)
+            cb.toggled.connect(lambda v, l=lay: self._set_layer(l, "enabled", v))
+            cell = QtWidgets.QWidget()
+            hl = QtWidgets.QHBoxLayout(cell)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setAlignment(Qt.AlignCenter)
+            hl.addWidget(cb)
+            self.tbl.setCellWidget(r, 1, cell)
+            sp = self.make_speed_spin(lay.speed)
+            sp.valueChanged.connect(lambda v, l=lay: self._set_layer(l, "speed", self.sp_from_disp(v)))
+            self.tbl.setCellWidget(r, 2, sp)
+            sp = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100, decimals=1, value=lay.power)
+            sp.valueChanged.connect(lambda v, l=lay: self._set_layer(l, "power", v))
+            self.tbl.setCellWidget(r, 3, sp)
+            sp = QtWidgets.QSpinBox(minimum=1, maximum=50, value=lay.passes)
+            sp.valueChanged.connect(lambda v, l=lay: self._set_layer(l, "passes", v))
+            self.tbl.setCellWidget(r, 4, sp)
+
+    def _set_layer(self, layer, attr, value):
+        setattr(layer, attr, value)
+        if attr == "enabled":
+            for it in self.design_items():
+                if value:
+                    it.hidden_colors.discard(layer.color)
+                else:
+                    it.hidden_colors.add(layer.color)
+                it.update()
+        self.on_items_changed()
+
+    def move_layer(self, d):
+        r = self.tbl.currentRow()
+        if r < 0 or not (0 <= r + d < len(self.layers)):
+            return
+        self.layers[r], self.layers[r + d] = self.layers[r + d], self.layers[r]
+        self.rebuild_layer_table()
+        self.tbl.selectRow(r + d)
+        self.on_items_changed()
+
+    def delete_selected(self):
+        for it in self.selected_items():
+            self.scene.removeItem(it)
+        self.sync_layers()
+
+    def duplicate_selected(self):
+        for it in self.selected_items():
+            if isinstance(it, ImageItem):
+                import copy
+                new = ImageItem(it.name, it.src, it.rect.width(), copy.copy(it.settings))
+                new.on_change = self.on_items_changed
+                self.scene.addItem(new)
+                new.setTransform(it.transform())
+                new.setPos(it.pos() + QtCore.QPointF(it.scene_rect().width() + 5, 0))
+                it.setSelected(False)
+                new.setSelected(True)
+                continue
+            new = DesignItem(it.name, it.layers)
+            new.on_change = self.on_items_changed
+            new.hidden_colors = set(it.hidden_colors)
+            self.scene.addItem(new)
+            new.setTransform(it.transform())
+            new.setPos(it.pos() + QtCore.QPointF(it.scene_rect().width() + 5, 0))
+            it.setSelected(False)
+            new.setSelected(True)
+        self.on_items_changed()
+
+    def center_selected(self):
+        for it in self.selected_items():
+            r = it.scene_rect()
+            it.moveBy(self.cfg.bed_w / 2 - r.center().x(), self.cfg.bed_h / 2 - r.center().y())
+
+    def rotate_selected(self):
+        for it in self.selected_items():
+            it.rotate90()
+        self.on_items_changed()
+
+    def refresh_transform_panel(self):
+        self.refresh_image_panel()
+        sel = self.selected_items()
+        self.grp_obj.setEnabled(len(sel) == 1)
+        if len(sel) != 1:
+            self.lbl_obj.setText(f"{len(sel)} objetos" if sel else "—")
+            return
+        it = sel[0]
+        r = it.scene_rect()
+        self._updating = True
+        self.sp_x.setValue(r.left())
+        self.sp_y.setValue(r.top())       # con Y hacia arriba, top() = Y mínima
+        self.sp_w.setValue(r.width())
+        self.sp_h.setValue(r.height())
+        self.lbl_obj.setText(it.name)
+        self._updating = False
+
+    def apply_transform_panel(self):
+        if self._updating:
+            return
+        sel = self.selected_items()
+        if len(sel) != 1:
+            return
+        it = sel[0]
+        r = it.scene_rect()
+        W, H = self.sp_w.value(), self.sp_h.value()
+        wch = abs(W - r.width()) > 1e-3 and r.width() > 1e-6
+        hch = abs(H - r.height()) > 1e-3 and r.height() > 1e-6
+        if wch or hch:
+            kx = W / r.width() if r.width() > 1e-6 else 1.0
+            ky = H / r.height() if r.height() > 1e-6 else 1.0
+            if self.chk_lock.isChecked():
+                k = kx if wch else ky
+                kx = ky = k
+            self.scale_item(it, kx, ky)
+            r = it.scene_rect()
+        it.moveBy(self.sp_x.value() - r.left(), self.sp_y.value() - r.top())
+        self.refresh_transform_panel()
+
+    def scale_item(self, it, kx, ky):
+        """Escala en los ejes de la cama (X, Y) conservando la esquina inferior izquierda."""
+        r0 = it.scene_rect()
+        t = it.transform()
+        it.setTransform(QtGui.QTransform.fromScale(t.m11() * kx, t.m22() * ky))
+        r1 = it.scene_rect()
+        it.moveBy(r0.left() - r1.left(), r0.top() - r1.top())
+
+    def scale_percent(self):
+        k = self.sp_pct.value() / 100.0
+        for it in self.selected_items():
+            self.scale_item(it, k, k)
+        self.sp_pct.setValue(100)
+        self.refresh_transform_panel()
+
+    def on_items_changed(self):
+        if not self._updating:
+            self.refresh_transform_panel()
+        if self.preview_item is not None:
+            self.scene.removeItem(self.preview_item)
+            self.preview_item = None
+            self.act_preview.setChecked(False)
+        self._est_timer.start()
+
+    def update_estimate(self):
+        job = build_job(self.all_items(), self.layers)
+        if not job:
+            self.lbl_est.setText("Tiempo estimado: —")
+            return
+        t = estimate_time(job, self.cfg.rapid)
+        self.lbl_est.setText(f"Tiempo estimado: {int(t // 60)} min {int(t % 60)} s "
+                             f"(aprox., sin aceleraciones)")
+
+    def toggle_preview(self, on):
+        if self.preview_item is not None:
+            self.scene.removeItem(self.preview_item)
+            self.preview_item = None
+        if not on:
+            return
+        job = build_job(self.all_items(), self.layers)
+        if not job:
+            self.act_preview.setChecked(False)
+            return
+        group = QtWidgets.QGraphicsItemGroup()
+        travel = QtGui.QPainterPath()
+        pos = QtCore.QPointF(0, 0)
+        for op in job:
+            if op.kind != "vector":
+                continue
+            lay = op.layer
+            cut = QtGui.QPainterPath()
+            for p in op.polys:
+                travel.moveTo(pos)
+                travel.lineTo(p[0, 0], p[0, 1])
+                cut.moveTo(p[0, 0], p[0, 1])
+                for x, y in p[1:]:
+                    cut.lineTo(x, y)
+                pos = QtCore.QPointF(p[-1, 0], p[-1, 1])
+            pen = QtGui.QPen(QtGui.QColor(lay.color))
+            pen.setCosmetic(True)
+            pen.setWidth(3)
+            ci = QtWidgets.QGraphicsPathItem(cut)
+            ci.setPen(pen)
+            ci.setOpacity(0.55)
+            group.addToGroup(ci)
+        pen = QtGui.QPen(QtGui.QColor("#e53935"))
+        pen.setCosmetic(True)
+        pen.setStyle(Qt.DashLine)
+        ti = QtWidgets.QGraphicsPathItem(travel)
+        ti.setPen(pen)
+        group.addToGroup(ti)
+        group.setZValue(50)
+        self.scene.addItem(group)
+        self.preview_item = group
+
+    # ───────────────────────── G-code ─────────────────────────
+    def prepare_job(self, for_machine=True):
+        job = build_job(self.all_items(), self.layers)
+        if not job:
+            QtWidgets.QMessageBox.information(self, APP_NAME,
+                                              "No hay nada que cortar (¿capas desactivadas?).")
+            return None
+        mn, mx = job_bounds(job)
+        relative = self.cmb_start.currentIndex() == 0
+        if relative:
+            start = self.status["wpos"][:2] if for_machine else [0.0, 0.0]
+            offset = (start[0] - mn[0], start[1] - mn[1])
+            home = tuple(start)
+        else:
+            offset, home = (0.0, 0.0), (0.0, 0.0)
+            if mn[0] < -0.01 or mn[1] < -0.01 or mx[0] > self.cfg.bed_w + 0.01 or \
+               mx[1] > self.cfg.bed_h + 0.01:
+                r = QtWidgets.QMessageBox.warning(
+                    self, APP_NAME, "Parte del diseño está fuera de la cama. ¿Continuar?",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+                if r != QtWidgets.QMessageBox.Yes:
+                    return None
+        return job, mn, mx, offset, home
+
+    def export_gcode(self):
+        prep = self.prepare_job(for_machine=False)
+        if not prep:
+            return
+        job, mn, mx, offset, home = prep
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Guardar G-code", "trabajo.gcode",
+                                                        "G-code (*.gcode *.nc *.gc)")
+        if not path:
+            return
+        lines = generate_gcode(job, self.cfg.smax, offset, home)
+        with open(path, "w", encoding="ascii", errors="ignore") as f:
+            f.write("\n".join(lines) + "\n")
+        self.log(f"G-code guardado: {path} ({len(lines)} líneas)")
+
+    # ───────────────────────── máquina ─────────────────────────
+    def refresh_ports(self):
+        self.cmb_port.clear()
+        if serial is None:
+            self.cmb_port.addItem("(instala pyserial)")
+            return
+        ports = sorted(serial.tools.list_ports.comports(), key=lambda p: p.device)
+        for p in ports:
+            self.cmb_port.addItem(f"{p.device}  {p.description or ''}".strip(), p.device)
+        if not ports:
+            self.cmb_port.addItem("(sin puertos)")
+
+    def toggle_connection(self):
+        if self.link is not None:
+            self.link.close_link()
+            return
+        port = self.cmb_port.currentData()
+        if serial is None or not port:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, "Elige un puerto serial válido.")
+            return
+        self.link = GrblLink(port, self.cfg.baud)
+        self.link.sig_log.connect(self.log)
+        self.link.sig_status.connect(self.on_status)
+        self.link.sig_progress.connect(self.on_progress)
+        self.link.sig_connected.connect(self.on_connected)
+        self.link.sig_setting.connect(self.on_grbl_setting)
+        self.link.sig_job_done.connect(self.on_job_done)
+        self.link.finished.connect(self.on_link_finished)
+        self.btn_conn.setEnabled(False)
+        self.link.start()
+
+    def on_connected(self, ok):
+        self.set_connected_ui(ok)
+        self.btn_conn.setEnabled(True)
+        self.btn_conn.setText("Desconectar" if ok else "Conectar")
+        if not ok:
+            self.head_item.setVisible(False)
+            self.lbl_grbl.setText("—")
+            self.lbl_state.setText("Desconectado")
+
+    def on_link_finished(self):
+        self.link = None
+        self.on_connected(False)
+
+    def set_connected_ui(self, ok):
+        for b in (self.btn_frame, self.btn_start, self.btn_pause, self.btn_stop, self.cmd_edit):
+            b.setEnabled(ok)
+
+    def on_grbl_setting(self, num, val):
+        self.grbl_settings[num] = val
+        if num == 30:
+            try:
+                smax = int(float(val))
+                if smax != self.cfg.smax:
+                    self.cfg.set("smax", smax)
+                    self.log(f"ℹ Potencia máxima ajustada a S{smax} según $30 de la máquina.")
+            except ValueError:
+                pass
+        if num == 32 and val.strip() != "1":
+            self.log("⚠ $32 (modo láser) está desactivado. Actívalo con $32=1 "
+                     "para que el láser se apague en los desplazamientos.")
+            r = QtWidgets.QMessageBox.question(
+                self, "Modo láser desactivado",
+                "La máquina tiene $32=0. Sin modo láser, el haz puede quedar encendido "
+                "durante los desplazamientos.\n\n¿Enviar $32=1 ahora?")
+            if r == QtWidgets.QMessageBox.Yes:
+                self.cmd("$32=1")
+
+    def on_status(self, st):
+        self.status = st
+        x, y = st["wpos"][0], st["wpos"][1]
+        self.lbl_grbl.setText(st["state"])
+        self.lbl_pos.setText(f"X {x:.2f}   Y {y:.2f}")
+        self.lbl_state.setText(f"{st['state']}   X {x:.1f}  Y {y:.1f}")
+        self.head_item.setPos(x, y)
+        self.head_item.setVisible(True)
+
+    def on_progress(self, done, total):
+        self.progress.setMaximum(max(total, 1))
+        self.progress.setValue(done)
+
+    def on_job_done(self, ok):
+        self.btn_pause.setChecked(False)
+        self.btn_start.setEnabled(True)
+        if ok:
+            self.log("✔ Trabajo terminado.")
+        else:
+            self.log("■ Trabajo detenido.")
+
+    def cmd(self, line):
+        if self.link:
+            self.link.send_line(line)
+
+    def send_console(self):
+        t = self.cmd_edit.text().strip()
+        if not t:
+            return
+        if t == "?":
+            self.link.realtime(b"?")
+        else:
+            self.cmd(t)
+        self.cmd_edit.clear()
+
+    def jog(self, dx, dy):
+        if not self.link:
+            return
+        s = float(self.cmb_step.currentText())
+        self.link.send_line(f"$J=G91 G21 X{dx * s:.3f} Y{dy * s:.3f} F{self.sp_from_disp(self.sp_jogf.value())}")
+
+    def frame_job(self):
+        prep = self.prepare_job()
+        if not prep:
+            return
+        job, mn, mx, offset, home = prep
+        lines = frame_gcode(mn, mx, offset)
+        lines.append(f"G0 X{home[0]:.3f} Y{home[1]:.3f}")
+        self.link.send_lines(lines)
+
+    def start_job(self):
+        if self.link is None or self.link.in_job:
+            return
+        if self.status.get("state", "").startswith("Alarm"):
+            QtWidgets.QMessageBox.warning(self, APP_NAME,
+                                          "La máquina está en ALARMA. Usa 'Desbloquear ($X)'.")
+            return
+        prep = self.prepare_job()
+        if not prep:
+            return
+        self._send(*prep)
+
+    def _custom_prep(self, job):
+        mn, mx = job_bounds(job)
+        start = self.status["wpos"][:2] if self.link else [0.0, 0.0]
+        return job, mn, mx, (start[0] - mn[0], start[1] - mn[1]), tuple(start)
+
+    def send_custom_job(self, job, title="Trabajo"):
+        if self.link is None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Conecta la máquina primero.")
+            return
+        if self.link.in_job:
+            return
+        self._send(*self._custom_prep(job), title=title)
+
+    def frame_custom_job(self, job):
+        if self.link is None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Conecta la máquina primero.")
+            return
+        job, mn, mx, offset, home = self._custom_prep(job)
+        self.link.send_lines(frame_gcode(mn, mx, offset) + [f"G0 X{home[0]:.3f} Y{home[1]:.3f}"])
+
+    def export_custom_job(self, job):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Guardar G-code", "test_material.gcode",
+                                                        "G-code (*.gcode *.nc *.gc)")
+        if path:
+            mn, _ = job_bounds(job)
+            lines = generate_gcode(job, self.cfg.smax, (-mn[0], -mn[1]), (0.0, 0.0))
+            with open(path, "w", encoding="ascii", errors="ignore") as f:
+                f.write("\n".join(lines) + "\n")
+            self.log(f"G-code guardado: {path} ({len(lines)} líneas)")
+
+    def _send(self, job, mn, mx, offset, home, title="Iniciar trabajo"):
+        if self.link is None or self.link.in_job:
+            return
+        if self.status.get("state", "").startswith("Alarm"):
+            QtWidgets.QMessageBox.warning(self, APP_NAME,
+                                          "La máquina está en ALARMA. Usa 'Desbloquear ($X)'.")
+            return
+        lines = generate_gcode(job, self.cfg.smax, offset, home)
+        t = estimate_time(job, self.cfg.rapid, offset)
+        size = mx - mn
+        r = QtWidgets.QMessageBox.question(
+            self, title,
+            f"Tamaño: {size[0]:.1f} × {size[1]:.1f} mm\n"
+            f"Tiempo estimado: {int(t // 60)} min {int(t % 60)} s\n"
+            f"Líneas de G-code: {len(lines)}\n\n"
+            "Usa gafas de protección, ventila el área y no dejes la máquina sola.\n"
+            "¿Iniciar?")
+        if r != QtWidgets.QMessageBox.Yes:
+            return
+        self.btn_start.setEnabled(False)
+        self.log(f"▶ Enviando trabajo ({len(lines)} líneas)…")
+        self.link.start_job(lines)
+
+    def toggle_pause(self, on):
+        if not self.link:
+            return
+        if on:
+            self.link.pause()
+            self.btn_pause.setText("▶ Reanudar")
+        else:
+            self.link.resume()
+            self.btn_pause.setText("❚❚ Pausar")
+
+    def stop_job(self):
+        if self.link:
+            self.link.stop_job()
+            self.btn_pause.setChecked(False)
+            self.btn_start.setEnabled(True)
+
+    def closeEvent(self, e):
+        if self.link is not None:
+            if self.link.in_job:
+                r = QtWidgets.QMessageBox.question(
+                    self, APP_NAME, "Hay un trabajo en curso. ¿Detenerlo y salir?")
+                if r != QtWidgets.QMessageBox.Yes:
+                    e.ignore()
+                    return
+            self.link.close_link()
+            self.link.wait(3000)
+        try:
+            self.scene.selectionChanged.disconnect()
+        except TypeError:
+            pass
+        e.accept()
+
+
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    w = MainWindow()
+    w.show()
+    if len(sys.argv) > 1:
+        w.import_files(sys.argv[1:])
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

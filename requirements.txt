@@ -1,0 +1,7 @@
+PyQt5>=5.15
+pyserial>=3.5
+svgelements>=1.9
+ezdxf>=1.1
+numpy>=1.21
+pymupdf>=1.23
+Pillow>=9.1
