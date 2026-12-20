@@ -24,7 +24,7 @@ El láser aparecerá como `/dev/ttyUSB0` o `/dev/ttyACM0`.
 ## Instalar desde Git y actualizar
 
 ```bash
-git clone https://github.com/TU_USUARIO/laserpy.git
+git clone https://github.com/Kretznaer/laserpy.git
 cd laserpy
 bash instalar.sh
 ```
