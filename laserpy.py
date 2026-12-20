@@ -2120,7 +2120,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not os.path.isdir(os.path.join(d, ".git")):
             QtWidgets.QMessageBox.information(
                 self, APP_NAME, "Esta copia no se instaló desde git, así que no se puede "
-                "actualizar automáticamente.\nInstálala con 'git clone' (ver LEEME.md).")
+                "actualizar automáticamente.\nInstálala con 'git clone' (ver README.md).")
             return
 
         def git(*args):
