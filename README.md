@@ -90,7 +90,8 @@ Los archivos de prueba están en `ejemplos/`.
 - Las capas que están en uso muestran su número.
 - Doble clic o clic derecho: parámetros de la capa (velocidad, potencia, pasadas, activa).
 - En la tabla de capas, doble clic en el color abre esos parámetros. **Seleccionar trazos** marca en el lienzo todos los trazos de la capa elegida.
-- Los parámetros de cada color se recuerdan aunque deje de usarse y lo vuelvas a asignar.
+- **Los parámetros de cada color se guardan solos**, apenas los cambias, en la tabla o en el diálogo de la capa. Quedan como predeterminados para siempre: al cerrar y abrir LaserPy, o al asignar ese color a otro trazo, ya vienen puestos.
+- Los ajustes de grabado de imagen también se recuerdan: una imagen nueva toma los últimos que usaste.
 
 ## Cortar trazos (✂, tecla C)
 

@@ -22,6 +22,7 @@ import math
 import time
 import queue
 import threading
+import json
 from collections import deque
 from dataclasses import dataclass
 
@@ -36,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -332,6 +333,17 @@ class Config:
 
     def set(self, key, value):
         self.s.setValue(key, value)
+
+    def get_json(self, key, default):
+        try:
+            v = self.s.value(key, "")
+            return json.loads(v) if v else default
+        except (TypeError, ValueError):
+            return default
+
+    def set_json(self, key, value):
+        self.s.setValue(key, json.dumps(value))
+        self.s.sync()
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -1716,6 +1728,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._panel_timer.timeout.connect(self.refresh_transform_panel)
         self.speed_unit = self.cfg.speed_unit if self.cfg.speed_unit in ("mm/min", "mm/s") else "mm/min"
         self.current_color = "#000000"
+        # perfiles de capa guardados: {color: {speed, power, passes}}
+        self.layer_store = {}
+        for c, d in self.cfg.get_json("layer_profiles", {}).items():
+            try:
+                self.layer_store[c] = Layer(c, True, int(d["speed"]), float(d["power"]),
+                                            int(d["passes"]))
+            except (KeyError, TypeError, ValueError):
+                pass
 
         self.scene = QtWidgets.QGraphicsScene()
         self.canvas = Canvas(self.scene)
@@ -2017,6 +2037,8 @@ class MainWindow(QtWidgets.QMainWindow):
         s.bidir = self.img_bidir.isChecked()
         s.overscan = self.img_overscan.value()
         sel[0].dirty = True
+        d = {k: v for k, v in s.__dict__.items() if k != "enabled"}
+        self.cfg.set_json("image_defaults", d)
         self._img_timer.start()
 
     def refresh_dirty_images(self):
@@ -2328,8 +2350,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for l in self.layers:
             if l.color == color:
                 return l
-        store = self.__dict__.setdefault("layer_store", {})
-        return store.setdefault(color, Layer(color))
+        return self.layer_store.setdefault(color, Layer(color))
 
     def edit_layer(self, color):
         lay = self.layer_for(color)
@@ -2363,6 +2384,8 @@ class MainWindow(QtWidgets.QMainWindow):
             lay.speed = self.sp_from_disp(sp.value())
             lay.power = pw.value()
             lay.passes = ps.value()
+            self.layer_store[color] = lay
+            self.save_layer_profiles()
             for it in self.design_items():
                 if lay.enabled:
                     it.hidden_colors.discard(color)
@@ -2621,6 +2644,11 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "No se pudo abrir la imagen",
                                           f"{os.path.basename(path)}:\n{e}")
             return
+        if settings is None:
+            settings = ImageSettings()
+            for k, v in self.cfg.get_json("image_defaults", {}).items():
+                if hasattr(settings, k) and k != "enabled":
+                    setattr(settings, k, type(getattr(settings, k))(v))
         item = ImageItem(os.path.basename(path), gray, w_mm, settings)
         item.on_change = self.on_items_changed
         self.scene.addItem(item)
@@ -2638,7 +2666,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for c in it.layers:
                 if c not in used:
                     used.append(c)
-        store = self.__dict__.setdefault("layer_store", {})
+        store = self.layer_store
         for l in self.layers:
             store[l.color] = l
         new = [l for l in self.layers if l.color in used]
@@ -2683,8 +2711,18 @@ class MainWindow(QtWidgets.QMainWindow):
             sp.valueChanged.connect(lambda v, l=lay: self._set_layer(l, "passes", v))
             self.tbl.setCellWidget(r, 4, sp)
 
+    def save_layer_profiles(self):
+        """Guarda velocidad, potencia y pasadas de cada color para las próximas sesiones."""
+        for l in self.layers:
+            self.layer_store[l.color] = l
+        self.cfg.set_json("layer_profiles", {
+            c: dict(speed=l.speed, power=l.power, passes=l.passes)
+            for c, l in self.layer_store.items()})
+
     def _set_layer(self, layer, attr, value):
         setattr(layer, attr, value)
+        if attr != "enabled":
+            self.save_layer_profiles()
         if attr == "enabled":
             for it in self.design_items():
                 if value:
