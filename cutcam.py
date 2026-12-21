@@ -3447,7 +3447,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QApplication.restoreOverrideCursor()
         if ok:
             QtWidgets.QMessageBox.information(self, APP_NAME,
-                                              "Actualizado. Cierra y vuelve a abrir CutCAM.")
+                                              "Actualizado. Cierra el programa y vuelve a abrirlo para usar la nueva versión.")
         else:
             QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo actualizar:\n{msg}")
 
