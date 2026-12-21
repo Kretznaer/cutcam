@@ -62,15 +62,17 @@ bash actualizar.sh
    ```bat
    git clone https://github.com/Kretznaer/cutcam.git
    cd cutcam
-   instalar.bat
+   .\instalar.bat
    ```
+
+   En PowerShell hay que escribir `.\` delante del nombre; sin eso responde «no se reconoce como nombre de un cmdlet».
 
    También puedes abrir la carpeta `cutcam` en el Explorador y hacer **doble clic en `instalar.bat`**.
 
    El instalador crea un entorno de Python propio en la carpeta `.venv` y pone un acceso directo de **CutCAM** en el escritorio y en el menú Inicio.
 4. Abre CutCAM desde el acceso directo. El láser aparecerá como un puerto **COM** (COM3, COM4…). Si no aparece ninguno, instala el driver **CH340**.
 
-**Actualizar en Windows:** en el programa, **Herramientas → Buscar actualizaciones**, o doble clic en **`actualizar.bat`**.
+**Actualizar en Windows:** en el programa, **Herramientas → Buscar actualizaciones**, o doble clic en **`actualizar.bat`** (desde la terminal: `.\actualizar.bat`).
 
 > Las actualizaciones automáticas solo funcionan si descargaste CutCAM con `git clone`. Si bajaste el ZIP desde GitHub, tendrás que descargarlo de nuevo para cada versión.
 
