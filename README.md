@@ -26,7 +26,7 @@ Programa para cortar, marcar y grabar imágenes con láseres que usan controlado
 
 ## Instalación
 
-CutCAM funciona en **Linux** y **Windows**. Necesita Python 3.8 o superior y Git. Todavía no se ha probado en macOS.
+CutCAM funciona en **Linux** y **Windows**. Necesita Python 3.8 o superior y Git.
 
 ### Linux
 
