@@ -88,10 +88,24 @@ Los archivos de prueba están en `ejemplos/`.
 **Paleta de capas** (abajo, como en LightBurn):
 - Clic en un color: asigna esa capa a los trazos seleccionados. También es el color con el que se dibuja.
 - Las capas que están en uso muestran su número.
-- Doble clic o clic derecho: parámetros de la capa (velocidad, potencia, pasadas, activa).
+- Doble clic o clic derecho: parámetros de la capa (velocidad, potencia, pasadas, mostrar, salida).
 - En la tabla de capas, **arrastra la celda del color** hacia arriba o abajo para cambiar el orden de ejecución. Doble clic en el color abre los parámetros. **Seleccionar trazos** marca en el lienzo todos los trazos de la capa elegida.
 - **Los parámetros de cada color se guardan solos**, apenas los cambias, en la tabla o en el diálogo de la capa. Quedan como predeterminados para siempre: al cerrar y abrir LaserPy, o al asignar ese color a otro trazo, ya vienen puestos.
 - Los ajustes de grabado de imagen también se recuerdan: una imagen nueva toma los últimos que usaste.
+
+### Mostrar y Salida
+
+En la tabla de capas:
+- **Mostrar:** oculta o muestra en el lienzo los trazos de ese color. Ocultos no se ven ni se pueden seleccionar, pero **siguen saliendo al láser** si *Salida* está marcada.
+- **Salida:** si está desmarcada, esa capa no se envía al láser ni se exporta. En el lienzo se dibuja punteada.
+
+## Vista previa (Ctrl+P)
+
+Abre una ventana aparte con el trabajo tal como lo recorrerá el láser:
+- Puedes activar o desactivar la vista de los **trazos de corte**, la **ruta del láser** (desplazamientos con el láser apagado, en rojo discontinuo) y las imágenes.
+- Muestra el **tiempo estimado**, la **longitud total de corte**, los desplazamientos y el tamaño del trabajo.
+- Incluye un detalle por capa, en orden de ejecución.
+- **Paso a paso:** con la barra o el botón *Reproducir* ves en qué orden se corta cada trazo, con la posición del cabezal.
 
 ## Cortar trazos (✂, tecla C)
 

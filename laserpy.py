@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.5.3"
+APP_VERSION = "0.6.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -302,6 +302,7 @@ class Layer:
     speed: int = 400       # mm/min
     power: float = 100.0   # %
     passes: int = 1
+    show: bool = True      # visible en el lienzo (no afecta a la salida)
 
 
 class Config:
@@ -908,6 +909,7 @@ class DesignItem(QtWidgets.QGraphicsItem):
     """Objeto vectorial: una o varias formas [(color, [polilíneas])].
     Coordenadas locales en mm con Y hacia arriba."""
     dark = False        # modo oscuro: los trazos negros se dibujan claros (solo en pantalla)
+    invisible = set()   # colores ocultos con "Mostrar" desactivado (ni se ven ni se pueden elegir)
     pick_width = 1.0    # ancho (mm) de la zona sensible al clic; lo ajusta el lienzo según el zoom
 
     def __init__(self, name, shapes):
@@ -955,6 +957,16 @@ class DesignItem(QtWidgets.QGraphicsItem):
         self.set_shapes([(color, polys) for _, polys in self.shapes])
         self.hidden_colors.clear()
 
+    def refresh_visibility(self):
+        """Oculta el objeto si todos sus colores están ocultos."""
+        self.prepareGeometryChange()
+        self._shape_cache = None
+        vis = any(c not in DesignItem.invisible for c in self.paths)
+        if not vis and self.isSelected():
+            self.setSelected(False)
+        self.setVisible(vis)
+        self.update()
+
     def scene_shapes(self):
         """Formas en coordenadas de la cama (con la transformación aplicada)."""
         T = self.sceneTransform()
@@ -975,13 +987,15 @@ class DesignItem(QtWidgets.QGraphicsItem):
         t = self.transform()
         k = max(abs(t.m11()), abs(t.m22()), 1e-6)
         w = DesignItem.pick_width / k
-        if self._shape_cache is None or abs(self._shape_cache[0] - w) > 1e-6:
+        key = (round(w, 6), frozenset(DesignItem.invisible))
+        if self._shape_cache is None or self._shape_cache[0] != key:
             full = QtGui.QPainterPath()
-            for pp in self.paths.values():
-                full.addPath(pp)
+            for c, pp in self.paths.items():
+                if c not in DesignItem.invisible:
+                    full.addPath(pp)
             st = QtGui.QPainterPathStroker()
             st.setWidth(w)
-            self._shape_cache = (w, st.createStroke(full))
+            self._shape_cache = (key, st.createStroke(full))
         return self._shape_cache[1]
 
     def rotate90(self):
@@ -1000,6 +1014,8 @@ class DesignItem(QtWidgets.QGraphicsItem):
     def paint(self, painter, option, widget=None):
         sel = self.isSelected()
         for color, pp in self.paths.items():
+            if color in DesignItem.invisible:
+                continue
             qc = QtGui.QColor(color)
             if DesignItem.dark and qc.lightness() < 70:
                 qc = QtGui.QColor("#e8e8e8")
@@ -1606,6 +1622,275 @@ class LayerTable(QtWidgets.QTableWidget):
         super().mouseReleaseEvent(e)
 
 
+def fmt_time(t):
+    t = int(round(t))
+    h, m, sec = t // 3600, (t % 3600) // 60, t % 60
+    return f"{h} h {m:02d} min {sec:02d} s" if h else f"{m} min {sec:02d} s"
+
+
+def fmt_len(mm):
+    return f"{mm / 1000:.2f} m" if mm >= 1000 else f"{mm:.0f} mm"
+
+
+class PreviewDialog(QtWidgets.QDialog):
+    """Ventana de vista previa: recorrido del láser, visibilidad y estadísticas."""
+
+    def __init__(self, main, job):
+        super().__init__(main)
+        self.main = main
+        self.job = job
+        self.setWindowTitle("Vista previa del trabajo")
+        self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+        self.resize(1150, 760)
+        th = main.theme()
+
+        # ── recorrido en orden ──
+        self.steps = []     # (tipo, datos, color)  tipo: "vec" | "img"
+        pos = np.array([0.0, 0.0])
+        self.cut_len = self.travel_len = 0.0
+        self.per_layer = []
+        rapid = main.cfg.rapid
+        for op in job:
+            if op.kind == "vector":
+                lay = op.layer
+                lc = 0.0
+                for _ in range(lay.passes):
+                    for p in op.polys:
+                        tr = np.array([pos, p[0]])
+                        tl = float(np.hypot(*(p[0] - pos)))
+                        cl = float(np.hypot(*np.diff(p, axis=0).T).sum())
+                        self.travel_len += tl
+                        self.cut_len += cl
+                        lc += cl
+                        self.steps.append(("vec", (tr, p), lay.color))
+                        pos = p[-1]
+                t = lc / max(lay.speed, 1) * 60
+                self.per_layer.append((lay.color, f"{lay.speed:g} mm/min · {lay.power:g}%", lc, t))
+            else:
+                s = op.s
+                rows = list(_raster_rows(op))
+                span = sum((b - a) * op.dx for _, a, b in rows) * s.passes
+                self.cut_len += span
+                first = np.array([op.x0, op.y0 + op.h])
+                self.travel_len += float(np.hypot(*(first - pos)))
+                self.steps.append(("img", op, None))
+                pos = np.array([op.x0 + op.w, op.y0])
+                t = estimate_time([op], rapid)
+                self.per_layer.append((None, f"Imagen {op.w:.0f}×{op.h:.0f} mm", span, t))
+        self.time = estimate_time(job, rapid)
+        mn, mx = job_bounds(job)
+
+        # ── vista ──
+        self.scene = QtWidgets.QGraphicsScene(self)
+        self.view = QtWidgets.QGraphicsView(self.scene)
+        self.view.setRenderHint(QtGui.QPainter.Antialiasing)
+        self.view.setDragMode(QtWidgets.QGraphicsView.ScrollHandDrag)
+        self.view.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorUnderMouse)
+        self.view.setBackgroundBrush(QtGui.QColor(th["canvas"]))
+        self.view.setTransform(QtGui.QTransform.fromScale(1, -1))
+        self.view.wheelEvent = self._wheel
+        W, H = main.cfg.bed_w, main.cfg.bed_h
+        bed = self.scene.addRect(0, 0, W, H, QtGui.QPen(Qt.NoPen), QtGui.QBrush(QtGui.QColor(th["bed"])))
+        bed.setZValue(-10)
+        pen = QtGui.QPen(QtGui.QColor(th["border"]))
+        pen.setCosmetic(True)
+        self.scene.addRect(0, 0, W, H, pen).setZValue(-9)
+        self.scene.setSceneRect(-30, -30, W + 60, H + 60)
+
+        self.img_items = []
+        for kind, data, _ in self.steps:
+            if kind == "img":
+                op = data
+                g = op.grid
+                shade = np.ascontiguousarray((255 - np.clip(g / max(op.s.pmax, 1e-6), 0, 1) * 235)
+                                             .astype(np.uint8))
+                hh, ww = shade.shape
+                qi = QtGui.QImage(shade.data, ww, hh, ww, QtGui.QImage.Format_Grayscale8).copy()
+                pi = self.scene.addPixmap(QtGui.QPixmap.fromImage(qi))
+                pi.setTransform(QtGui.QTransform(op.w / ww, 0, 0, -op.h / hh, op.x0, op.y0 + op.h))
+                pi.setZValue(-5)
+                self.img_items.append((len(self.img_items), pi))
+        self.cut_items = {}
+        self.travel_item = self.scene.addPath(QtGui.QPainterPath())
+        tp = QtGui.QPen(QtGui.QColor("#e53935"))
+        tp.setCosmetic(True)
+        tp.setStyle(Qt.DashLine)
+        self.travel_item.setPen(tp)
+        self.travel_item.setZValue(5)
+        hp = QtGui.QPen(QtGui.QColor("#1e88e5"))
+        hp.setCosmetic(True)
+        hp.setWidth(2)
+        path = QtGui.QPainterPath()
+        path.addEllipse(QtCore.QPointF(0, 0), 2.5, 2.5)
+        path.moveTo(-5, 0); path.lineTo(5, 0); path.moveTo(0, -5); path.lineTo(0, 5)
+        self.head = self.scene.addPath(path, hp)
+        self.head.setZValue(10)
+
+        # ── panel derecho ──
+        side = QtWidgets.QWidget()
+        sv = QtWidgets.QVBoxLayout(side)
+        g = QtWidgets.QGroupBox("Mostrar")
+        gv = QtWidgets.QVBoxLayout(g)
+        self.chk_cut = QtWidgets.QCheckBox("Trazos de corte / grabado")
+        self.chk_travel = QtWidgets.QCheckBox("Ruta del láser (desplazamientos con láser apagado)")
+        self.chk_img = QtWidgets.QCheckBox("Imágenes")
+        for c in (self.chk_cut, self.chk_travel, self.chk_img):
+            c.setChecked(True)
+            c.toggled.connect(self.redraw)
+            gv.addWidget(c)
+        self.chk_img.setVisible(bool(self.img_items))
+        sv.addWidget(g)
+
+        g = QtWidgets.QGroupBox("Estadísticas")
+        f = QtWidgets.QFormLayout(g)
+        big = QtGui.QFont()
+        big.setPointSize(big.pointSize() + 3)
+        big.setBold(True)
+        self.lbl_time = QtWidgets.QLabel(fmt_time(self.time))
+        self.lbl_time.setFont(big)
+        self.lbl_cut = QtWidgets.QLabel(fmt_len(self.cut_len))
+        self.lbl_cut.setFont(big)
+        f.addRow("Tiempo estimado:", self.lbl_time)
+        f.addRow("Longitud de corte:", self.lbl_cut)
+        f.addRow("Desplazamientos:", QtWidgets.QLabel(fmt_len(self.travel_len)))
+        nv = sum(1 for k, _, _ in self.steps if k == "vec")
+        f.addRow("Trazos (con pasadas):", QtWidgets.QLabel(str(nv)))
+        f.addRow("Tamaño del trabajo:", QtWidgets.QLabel(f"{mx[0] - mn[0]:.1f} × {mx[1] - mn[1]:.1f} mm"))
+        note = QtWidgets.QLabel("El tiempo es aproximado: no incluye aceleraciones.")
+        note.setEnabled(False)
+        note.setWordWrap(True)
+        f.addRow(note)
+        sv.addWidget(g)
+
+        g = QtWidgets.QGroupBox("Por capa (en orden de ejecución)")
+        gl = QtWidgets.QVBoxLayout(g)
+        tb = QtWidgets.QTableWidget(len(self.per_layer), 3)
+        tb.setHorizontalHeaderLabels(["Capa", "Corte", "Tiempo"])
+        tb.verticalHeader().setVisible(False)
+        tb.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        tb.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        for r, (color, desc, ln, t) in enumerate(self.per_layer):
+            it = QtWidgets.QTableWidgetItem(desc)
+            if color:
+                it.setBackground(QtGui.QColor(color))
+                it.setForeground(QtGui.QColor("white" if QtGui.QColor(color).lightness() < 128 else "black"))
+            tb.setItem(r, 0, it)
+            tb.setItem(r, 1, QtWidgets.QTableWidgetItem(fmt_len(ln)))
+            tb.setItem(r, 2, QtWidgets.QTableWidgetItem(fmt_time(t)))
+        gl.addWidget(tb)
+        sv.addWidget(g, 1)
+
+        g = QtWidgets.QGroupBox("Recorrido paso a paso")
+        gv = QtWidgets.QVBoxLayout(g)
+        self.slider = QtWidgets.QSlider(Qt.Horizontal)
+        self.slider.setRange(0, len(self.steps))
+        self.slider.setValue(len(self.steps))
+        self.slider.valueChanged.connect(self.redraw)
+        h = QtWidgets.QHBoxLayout()
+        self.btn_play = QtWidgets.QPushButton("▶ Reproducir")
+        self.btn_play.setCheckable(True)
+        self.btn_play.toggled.connect(self._play)
+        self.lbl_step = QtWidgets.QLabel()
+        h.addWidget(self.btn_play)
+        h.addWidget(self.lbl_step, 1)
+        gv.addWidget(self.slider)
+        gv.addLayout(h)
+        sv.addWidget(g)
+        self.timer = QtCore.QTimer(self, interval=30)
+        self.timer.timeout.connect(self._tick)
+
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        bb.button(QtWidgets.QDialogButtonBox.Close).setText("Cerrar")
+        bb.rejected.connect(self.reject)
+        sv.addWidget(bb)
+
+        split = QtWidgets.QSplitter()
+        split.addWidget(self.view)
+        side.setMinimumWidth(340)
+        split.addWidget(side)
+        split.setStretchFactor(0, 1)
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.addWidget(split)
+        self.redraw()
+        QtCore.QTimer.singleShot(0, self.fit)
+
+    def _wheel(self, e):
+        f = 1.2 if e.angleDelta().y() > 0 else 1 / 1.2
+        self.view.scale(f, f)
+
+    def fit(self):
+        mn, mx = job_bounds(self.job)
+        r = QtCore.QRectF(QtCore.QPointF(mn[0], mn[1]), QtCore.QPointF(mx[0], mx[1]))
+        m = max(r.width(), r.height()) * 0.08 + 5
+        self.view.fitInView(r.adjusted(-m, -m, m, m), Qt.KeepAspectRatio)
+
+    def _play(self, on):
+        if on:
+            if self.slider.value() >= self.slider.maximum():
+                self.slider.setValue(0)
+            self.btn_play.setText("❚❚ Pausa")
+            self.timer.start()
+        else:
+            self.btn_play.setText("▶ Reproducir")
+            self.timer.stop()
+
+    def _tick(self):
+        n = self.slider.maximum()
+        step = max(1, n // 300)
+        v = self.slider.value() + step
+        if v >= n:
+            self.slider.setValue(n)
+            self.btn_play.setChecked(False)
+        else:
+            self.slider.setValue(v)
+
+    def redraw(self, *a):
+        k = self.slider.value()
+        travel = QtGui.QPainterPath()
+        cuts = {}
+        last = QtCore.QPointF(0, 0)
+        img_i = 0
+        for i, (kind, data, color) in enumerate(self.steps[:k]):
+            if kind == "vec":
+                tr, p = data
+                travel.moveTo(tr[0, 0], tr[0, 1])
+                travel.lineTo(tr[1, 0], tr[1, 1])
+                pp = cuts.setdefault(color, QtGui.QPainterPath())
+                pp.moveTo(p[0, 0], p[0, 1])
+                for x, y in p[1:]:
+                    pp.lineTo(x, y)
+                last = QtCore.QPointF(p[-1, 0], p[-1, 1])
+            else:
+                img_i += 1
+                last = QtCore.QPointF(data.x0 + data.w, data.y0)
+        self.travel_item.setPath(travel)
+        self.travel_item.setVisible(self.chk_travel.isChecked())
+        for c, it in list(self.cut_items.items()):
+            if c not in cuts:
+                it.setPath(QtGui.QPainterPath())
+        for c, pp in cuts.items():
+            if c not in self.cut_items:
+                qc = QtGui.QColor(c)
+                if DesignItem.dark and qc.lightness() < 70:
+                    qc = QtGui.QColor("#e8e8e8")
+                pen = QtGui.QPen(qc)
+                pen.setCosmetic(True)
+                pen.setWidthF(1.6)
+                self.cut_items[c] = self.scene.addPath(QtGui.QPainterPath(), pen)
+            self.cut_items[c].setPath(pp)
+        for it in self.cut_items.values():
+            it.setVisible(self.chk_cut.isChecked())
+        for idx, pi in self.img_items:
+            pi.setVisible(self.chk_img.isChecked() and idx < img_i)
+        self.head.setPos(last)
+        self.head.setVisible(0 < k < len(self.steps))
+        self.lbl_step.setText(f"Paso {k} de {len(self.steps)}")
+
+    def closeEvent(self, e):
+        self.timer.stop()
+        super().closeEvent(e)
+
+
 class TextDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2007,8 +2292,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
 
         m = mb.addMenu("&Ver")
-        self.act_preview = act(m, "Vista previa del recorrido", self.toggle_preview, None, "Ctrl+P",
-                               True, True)
+        self.act_preview = act(m, "Vista previa…", self.open_preview, None, "Ctrl+P", True)
         act(m, "Ajustar vista", self.fit_view, None, "Ctrl+0", True)
         m.addSeparator()
         self.act_dark = act(m, "Modo oscuro", lambda on: self.apply_theme(on, save=True), None, None,
@@ -2025,10 +2309,18 @@ class MainWindow(QtWidgets.QMainWindow):
         dock = QtWidgets.QDockWidget("Panel", self)
         dock.setFeatures(QtWidgets.QDockWidget.NoDockWidgetFeatures)
         tabs = QtWidgets.QTabWidget()
-        tabs.addTab(self._build_layers_tab(), "Diseño y capas")
-        tabs.addTab(self._build_laser_tab(), "Láser")
+
+        def scrolled(widget):
+            sa = QtWidgets.QScrollArea()
+            sa.setWidgetResizable(True)
+            sa.setFrameShape(QtWidgets.QFrame.NoFrame)
+            sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            sa.setWidget(widget)
+            return sa
+        tabs.addTab(scrolled(self._build_layers_tab()), "Diseño y capas")
+        tabs.addTab(scrolled(self._build_laser_tab()), "Láser")
         dock.setWidget(tabs)
-        dock.setMinimumWidth(400)
+        dock.setMinimumWidth(430)
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
 
     def _build_layers_tab(self):
@@ -2088,14 +2380,16 @@ class MainWindow(QtWidgets.QMainWindow):
         # Tabla de capas
         g2 = QtWidgets.QGroupBox("Capas (de arriba hacia abajo; arrastra el color para reordenar)")
         v2 = QtWidgets.QVBoxLayout(g2)
-        self.tbl = LayerTable(0, 5)
+        self.tbl = LayerTable(0, 6)
         self.tbl.sig_row_moved.connect(self.move_layer_to)
-        self.tbl.setHorizontalHeaderLabels(["Color", "Activa", "Velocidad", "Potencia %", "Pasadas"])
+        self.tbl.setHorizontalHeaderLabels(["Color", "Mostrar", "Salida", "Velocidad", "Potencia %", "Pasadas"])
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.tbl.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         hh = self.tbl.horizontalHeader()
         hh.setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        for col in (1, 2):
+            hh.setSectionResizeMode(col, QtWidgets.QHeaderView.ResizeToContents)
         v2.addWidget(self.tbl)
         h = QtWidgets.QHBoxLayout()
         bs = QtWidgets.QPushButton("Seleccionar trazos de la capa")
@@ -2122,7 +2416,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_image_group(self):
         g = QtWidgets.QGroupBox("Grabado de imagen")
         f = QtWidgets.QGridLayout(g)
-        self.img_enabled = QtWidgets.QCheckBox("Activa")
+        self.img_enabled = QtWidgets.QCheckBox("Salida")
+        self.img_enabled.setToolTip("Enviar esta imagen al láser")
         self.img_mode = QtWidgets.QComboBox()
         for k, t in IMAGE_MODES:
             self.img_mode.addItem(t, k)
@@ -2353,7 +2648,10 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addWidget(self.cmd_edit)
         dock.setWidget(w)
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
-        dock.setMaximumHeight(220)
+        dock.setMaximumHeight(200)
+        self.console.setMinimumHeight(40)
+        self.console_dock = dock
+        QtCore.QTimer.singleShot(0, lambda: self.resizeDocks([dock], [120], Qt.Vertical))
 
     def log(self, text):
         self.console.appendPlainText(text)
@@ -2549,13 +2847,16 @@ class MainWindow(QtWidgets.QMainWindow):
         sw = QtWidgets.QLabel()
         sw.setFixedHeight(18)
         sw.setStyleSheet(f"background:{color}; border-radius:3px;")
-        en = QtWidgets.QCheckBox("Activa (se envía al láser)")
+        en = QtWidgets.QCheckBox("Salida (se envía al láser)")
         en.setChecked(lay.enabled)
+        sh = QtWidgets.QCheckBox("Mostrar en el lienzo")
+        sh.setChecked(lay.show)
         sp = self.make_speed_spin(lay.speed)
         pw = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100, decimals=1, value=lay.power, suffix=" %")
         ps = QtWidgets.QSpinBox(minimum=1, maximum=50, value=lay.passes)
         n = sum(1 for it in self.design_items() if color in it.layers)
         f.addRow(sw)
+        f.addRow(sh)
         f.addRow(en)
         f.addRow("Velocidad:", sp)
         f.addRow("Potencia:", pw)
@@ -2569,11 +2870,13 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow(bb)
         if d.exec_():
             lay.enabled = en.isChecked()
+            lay.show = sh.isChecked()
             lay.speed = self.sp_from_disp(sp.value())
             lay.power = pw.value()
             lay.passes = ps.value()
             self.layer_store[color] = lay
             self.save_layer_profiles()
+            self.apply_layer_visibility()
             for it in self.design_items():
                 if lay.enabled:
                     it.hidden_colors.discard(color)
@@ -2863,6 +3166,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 new.append(store.setdefault(c, Layer(c)))
         self.layers = new
         self.rebuild_layer_table()
+        self.apply_layer_visibility()
         self._update_color_buttons()
         self.on_items_changed()
 
@@ -2880,24 +3184,27 @@ class MainWindow(QtWidgets.QMainWindow):
             sw.setForeground(QtGui.QColor("white" if QtGui.QColor(lay.color).lightness() < 128 else "black"))
             sw.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.tbl.setItem(r, 0, sw)
-            cb = QtWidgets.QCheckBox()
-            cb.setChecked(lay.enabled)
-            cb.toggled.connect(lambda v, l=lay: self._set_layer(l, "enabled", v))
-            cell = QtWidgets.QWidget()
-            hl = QtWidgets.QHBoxLayout(cell)
-            hl.setContentsMargins(0, 0, 0, 0)
-            hl.setAlignment(Qt.AlignCenter)
-            hl.addWidget(cb)
-            self.tbl.setCellWidget(r, 1, cell)
+            for col, attr, tip in ((1, "show", "Mostrar u ocultar estos trazos en el lienzo"),
+                                   (2, "enabled", "Salida: enviar esta capa al láser")):
+                cb = QtWidgets.QCheckBox()
+                cb.setChecked(getattr(lay, attr))
+                cb.setToolTip(tip)
+                cb.toggled.connect(lambda v, l=lay, a=attr: self._set_layer(l, a, v))
+                cell = QtWidgets.QWidget()
+                hl = QtWidgets.QHBoxLayout(cell)
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setAlignment(Qt.AlignCenter)
+                hl.addWidget(cb)
+                self.tbl.setCellWidget(r, col, cell)
             sp = self.make_speed_spin(lay.speed)
             sp.valueChanged.connect(lambda v, l=lay: self._set_layer(l, "speed", self.sp_from_disp(v)))
-            self.tbl.setCellWidget(r, 2, sp)
+            self.tbl.setCellWidget(r, 3, sp)
             sp = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100, decimals=1, value=lay.power)
             sp.valueChanged.connect(lambda v, l=lay: self._set_layer(l, "power", v))
-            self.tbl.setCellWidget(r, 3, sp)
+            self.tbl.setCellWidget(r, 4, sp)
             sp = QtWidgets.QSpinBox(minimum=1, maximum=50, value=lay.passes)
             sp.valueChanged.connect(lambda v, l=lay: self._set_layer(l, "passes", v))
-            self.tbl.setCellWidget(r, 4, sp)
+            self.tbl.setCellWidget(r, 5, sp)
 
     def save_layer_profiles(self):
         """Guarda velocidad, potencia y pasadas de cada color para las próximas sesiones."""
@@ -2907,8 +3214,16 @@ class MainWindow(QtWidgets.QMainWindow):
             c: dict(speed=l.speed, power=l.power, passes=l.passes)
             for c, l in self.layer_store.items()})
 
+    def apply_layer_visibility(self):
+        DesignItem.invisible = {l.color for l in self.layers if not l.show}
+        for it in self.design_items():
+            it.refresh_visibility()
+
     def _set_layer(self, layer, attr, value):
         setattr(layer, attr, value)
+        if attr == "show":
+            self.apply_layer_visibility()
+            return
         if attr != "enabled":
             self.save_layer_profiles()
         if attr == "enabled":
@@ -3263,6 +3578,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_est.setText(f"Tiempo estimado: {int(t // 60)} min {int(t % 60)} s "
                              f"(aprox., sin aceleraciones)")
 
+    def open_preview(self):
+        job = build_job(self.all_items(), self.layers)
+        if not job:
+            QtWidgets.QMessageBox.information(self, APP_NAME,
+                                              "No hay nada que previsualizar (¿capas sin salida?).")
+            return
+        self._preview = PreviewDialog(self, job)
+        self._preview.show()
+
     def toggle_preview(self, on):
         if self.preview_item is not None:
             self.scene.removeItem(self.preview_item)
@@ -3575,7 +3899,7 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     w = MainWindow()
-    w.show()
+    w.showMaximized()
     if len(sys.argv) > 1:
         w.import_files(sys.argv[1:])
     sys.exit(app.exec_())
