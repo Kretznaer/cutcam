@@ -6,6 +6,24 @@ Programa para cortar, marcar y grabar imágenes con láseres que usan controlado
 
 > **Estado de las pruebas:** por ahora CutCAM se está probando con una **Creality Falcon 5W**. En próximas versiones se probará con otras marcas y modelos de láser GRBL.
 
+![CutCAM en modo oscuro](docs/img/principal.png)
+
+## Capturas
+
+**Varias hojas y varias camas por hoja.** Cada hoja es una pestaña y dentro puedes tener varias camas a la vista, ordenadas en filas de hasta 5. Marca con la casilla **Cortada** las que ya terminaste: la pestaña lleva la cuenta (por ejemplo «3/6 ✓»).
+
+![Marcar camas como cortadas y cambiar de hoja](docs/img/camas.gif)
+
+![Una hoja con seis camas, tres ya cortadas](docs/img/hojas_y_camas.png)
+
+**Vista previa** con el recorrido del láser, el tiempo estimado y la longitud de corte.
+
+![Vista previa del trabajo](docs/img/vista_previa.png)
+
+**Menú del clic derecho**: cortar, copiar, pegar, duplicar, agrupar y bloquear (los objetos bloqueados muestran un candado).
+
+![Menú del clic derecho con objetos bloqueados](docs/img/menu_contextual.png)
+
 ## Instalación
 
 Requiere Python 3.8 o superior.
