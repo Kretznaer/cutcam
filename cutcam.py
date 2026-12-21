@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -2156,6 +2156,35 @@ def make_tool_icon(kind, size=24):
             p.setFont(f)
             p.setPen(ink)
             p.drawText(QtCore.QRectF(0, 9, s, s - 9), Qt.AlignCenter, "180")
+    elif kind in ("undo", "redo"):
+        d = 1 if kind == "redo" else -1
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QtGui.QPen(acc, 2.4, Qt.SolidLine, Qt.RoundCap))
+        path = QtGui.QPainterPath()
+        if d < 0:
+            path.moveTo(19, 19)
+            path.cubicTo(19, 9, 13, 8, 6, 9)
+            tip, back = QtCore.QPointF(4, 9), 1
+        else:
+            path.moveTo(5, 19)
+            path.cubicTo(5, 9, 11, 8, 18, 9)
+            tip, back = QtCore.QPointF(20, 9), -1
+        p.drawPath(path)
+        p.setPen(Qt.NoPen)
+        p.setBrush(acc)
+        p.drawPolygon(QtGui.QPolygonF([tip, tip + QtCore.QPointF(6 * back, -5),
+                                       tip + QtCore.QPointF(6 * back, 5)]))
+    elif kind == "save":
+        p.setPen(QtGui.QPen(acc, 1.6))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QtCore.QRectF(3.5, 3.5, 17, 17), 2, 2)
+        p.setBrush(acc)
+        p.setPen(Qt.NoPen)
+        p.drawRect(QtCore.QRectF(7, 3.5, 10, 6))
+        p.setBrush(QtGui.QColor("#ffffff"))
+        p.drawRect(QtCore.QRectF(13.5, 4.5, 2.2, 4))
+        p.setBrush(acc)
+        p.drawRect(QtCore.QRectF(6.5, 13, 11, 7.5))
     elif kind in ("flip_h", "flip_v"):
         p.setBrush(acc)
         p.setPen(Qt.NoPen)
@@ -2777,8 +2806,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return a
 
         m = mb.addMenu("&Archivo")
-        act(m, "Abrir…", self.open_dialog, QtWidgets.QStyle.SP_DialogOpenButton, "Ctrl+O", True)
-        act(m, "Guardar proyecto", self.save_project, QtWidgets.QStyle.SP_DriveFDIcon, "Ctrl+S", True)
+        a_open = act(m, "Abrir…", self.open_dialog, QtWidgets.QStyle.SP_DialogOpenButton, "Ctrl+O", True)
+        a_save = act(m, "Guardar proyecto", self.save_project, None, "Ctrl+S", True)
+        a_save.setIcon(make_tool_icon("save"))
         act(m, "Guardar proyecto como…", lambda: self.save_project(ask=True), None, "Ctrl+Shift+S")
         m.addSeparator()
         act(m, "Exportar G-code…", self.export_gcode, QtWidgets.QStyle.SP_DialogSaveButton, "Ctrl+E", True)
@@ -2790,9 +2820,11 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
 
         m = mb.addMenu("&Editar")
-        self.act_undo = act(m, "Deshacer", self.undo, QtWidgets.QStyle.SP_ArrowBack, None, True)
+        self.act_undo = act(m, "Deshacer", self.undo, None, None, True)
+        self.act_undo.setIcon(make_tool_icon("undo"))
         self.act_undo.setShortcuts([QtGui.QKeySequence("Ctrl+Z")])
-        self.act_redo = act(m, "Rehacer", self.redo, QtWidgets.QStyle.SP_ArrowForward, None, True)
+        self.act_redo = act(m, "Rehacer", self.redo, None, None, True)
+        self.act_redo.setIcon(make_tool_icon("redo"))
         self.act_redo.setShortcuts([QtGui.QKeySequence("Ctrl+Y"), QtGui.QKeySequence("Ctrl+Shift+Z")])
         tb.addSeparator()
         m.addSeparator()
@@ -2809,6 +2841,13 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "Simetría vertical", lambda: self.mirror_selection(False), None, None)
         act(m, "Centrar en la cama", self.center_selected, None, None)
         tb.addSeparator()
+
+        for a, tip in ((a_open, "Abrir (Ctrl+O)"), (a_save, "Guardar proyecto (Ctrl+S)"),
+                       (self.act_undo, "Deshacer (Ctrl+Z)"), (self.act_redo, "Rehacer (Ctrl+Y)")):
+            a.setToolTip(tip)
+            b = tb.widgetForAction(a)
+            if b is not None:
+                b.setToolButtonStyle(Qt.ToolButtonIconOnly)
 
         m = mb.addMenu("&Ver")
         self.act_preview = act(m, "Vista previa…", self.open_preview, None, "Ctrl+P", True)
@@ -3330,10 +3369,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_sides = tb.insertWidget(nxt, self.sp_sides)
         self.act_sides_lbl.setVisible(False)
         self.act_sides.setVisible(False)
-        self.chk_snap = QtWidgets.QCheckBox("Imán\n1 mm")
-        self.chk_snap.setToolTip("Ajustar los puntos a la cuadrícula de 1 mm")
-        self.chk_snap.toggled.connect(lambda v: setattr(self.canvas, "snap", v))
-        tb.addWidget(self.chk_snap)
         self.addToolBar(Qt.LeftToolBarArea, tb)
 
     def set_tool(self, key):

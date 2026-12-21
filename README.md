@@ -98,8 +98,6 @@ Como el selector de impresoras de un slicer, arriba del panel derecho está **M�
 
 **Polilínea:** clic en cada punto. Termina con doble clic, Enter o clic derecho. Haz clic en el primer punto para cerrarla.
 
-**Imán 1 mm:** ajusta los puntos a la cuadrícula.
-
 **Esc:** cancela lo que estás dibujando.
 
 **Paleta de colores** (barra inferior):
