@@ -38,7 +38,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -1463,6 +1463,7 @@ class Canvas(QtWidgets.QGraphicsView):
     sig_context = pyqtSignal(float, float, QtCore.QPoint)    # x, y en el lienzo + posición global
     sig_bed_context = pyqtSignal(float, float, QtCore.QPoint)  # clic derecho en un área vacía
     sig_click = pyqtSignal(float, float)                     # clic izquierdo (para activar la cama)
+    sig_zoom = pyqtSignal()                                  # cambió el zoom
 
     DRAG_TOOLS = ("line", "rect", "ellipse", "polygon")
 
@@ -1580,6 +1581,7 @@ class Canvas(QtWidgets.QGraphicsView):
     def wheelEvent(self, e):
         f = 1.2 if e.angleDelta().y() > 0 else 1 / 1.2
         self.scale(f, f)
+        self.sig_zoom.emit()
 
     def _px_to_mm(self, px):
         return px / max(abs(self.transform().m11()), 1e-6)
@@ -2916,6 +2918,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.sig_cut_point.connect(self.cut_at_point)
         self.canvas.sig_context.connect(self.context_menu)
         self.canvas.sig_bed_context.connect(self.bed_context_menu)
+        self.canvas.sig_zoom.connect(self._update_bed_checks)
         self.canvas.sig_click.connect(
             lambda x, y: QtCore.QTimer.singleShot(0, lambda: self.set_active_bed(self.bed_index_at(x, y))))
         self.canvas.get_sel = self.editable
@@ -3933,6 +3936,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for it in self.bed_items:
             self.scene.removeItem(it)
         self.bed_items = []
+        self._bed_marks = []
         th = self.theme()
         total = QtCore.QRectF()
         for i, b in enumerate(self.beds):
@@ -3985,7 +3989,6 @@ class MainWindow(QtWidgets.QMainWindow):
             t.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations)
             t.setPos(ox + W, oy)
             br = t.boundingRect()
-            t.setTransform(QtGui.QTransform.fromTranslate(-br.width() - 6, -br.height() - 3))
             t.setZValue(-16)
             self.scene.addItem(t)
             self.bed_items.append(t)
@@ -4000,10 +4003,11 @@ class MainWindow(QtWidgets.QMainWindow):
             px.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations)
             sz = cb.sizeHint()
             px.setPos(ox + W, oy + H)
-            px.setTransform(QtGui.QTransform.fromTranslate(-sz.width(), -sz.height() - 3))
+            self._bed_marks.append((t, px, cb, W, i))
             px.setZValue(61)
             self.bed_items.append(px)
         self.scene.setSceneRect(total.adjusted(-80, -80, 80, 120))
+        self._update_bed_checks()
         self.canvas.ruler_origin = (self.bed["ox"], self.bed["oy"])
         self.canvas.update_rulers()
         # marcador del cabezal
@@ -4018,6 +4022,36 @@ class MainWindow(QtWidgets.QMainWindow):
             self.head_item = self.scene.addPath(path, pen)
             self.head_item.setZValue(100)
             self.head_item.setVisible(False)
+
+    def _update_bed_checks(self):
+        """Adapta la casilla «Cortada» y el número de cada cama al zoom para que nunca tapen las camas:
+        - zoom normal: «☐ Cortada» completa, sobre la esquina superior derecha;
+        - cama pequeña en pantalla: solo el cuadrito, dentro de la esquina, a lo sumo 1/4 del ancho de la cama;
+        - cama diminuta: se oculta (el velo verde sigue indicando el estado; clic derecho para cambiarlo)."""
+        k = abs(self.canvas.transform().m11()) or 1.0
+        gap_px = self.BED_GAP * 2 * k
+        for t, px, cb, W, i in getattr(self, "_bed_marks", []):
+            bed_px = W * k
+            cb.setText("Cortada")
+            full = cb.sizeHint()
+            fits_above = i < self.BED_COLS or gap_px >= full.height() + 6
+            if bed_px >= full.width() * 1.15 and fits_above:
+                px.setVisible(True)
+                px.resize(QtCore.QSizeF(full))
+                px.setTransform(QtGui.QTransform.fromTranslate(-full.width(), -full.height() - 3))
+            else:
+                cb.setText("")
+                ind = cb.sizeHint()
+                px.resize(QtCore.QSizeF(ind))
+                sc = min(1.0, bed_px * 0.25 / max(ind.width(), 1))
+                px.setVisible(sc * ind.width() >= 9)
+                px.setTransform(QtGui.QTransform.fromScale(sc, sc)
+                                * QtGui.QTransform.fromTranslate(-ind.width() * sc - 3, 3))
+            br = t.boundingRect()
+            sn = min(1.0, bed_px * 0.3 / max(br.width(), 1))
+            t.setVisible(sn * br.height() >= 6)
+            t.setTransform(QtGui.QTransform.fromScale(sn, sn)
+                           * QtGui.QTransform.fromTranslate(-br.width() * sn - 4, -br.height() * sn - 2))
 
     def _bed_check_css(self):
         """Casilla con cuadrito siempre visible (claro y oscuro) y visto verde al marcarla."""
@@ -4047,6 +4081,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for b in self.beds:
             r = r.united(self.bed_rect(b))
         self.canvas.fitInView(r.adjusted(-15, -15, 15, 30), Qt.KeepAspectRatio)
+        self._update_bed_checks()
 
     def bed_job(self, i=None, items=None, beds=None, layers=None):
         """Trabajo de una cama, en coordenadas de esa cama (origen en su esquina inf. izq.)."""
