@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -973,7 +973,8 @@ def _img_from_b64(txt):
     return im.convert("L")
 
 
-def project_to_dict(plates, active, layer_store, machine):
+def project_to_dict(plates, active, profiles, machines):
+    """profiles: {id_máquina: {color: Layer}};  machines: {id_máquina: dict de la máquina}."""
     out = []
     for p in plates:
         st = p["state"] or dict(items=[], layers=[])
@@ -988,15 +989,20 @@ def project_to_dict(plates, active, layer_store, machine):
                 base.update(shapes=[[c, [q.tolist() for q in polys]] for c, polys in data],
                             hidden=sorted(extra))
             items.append(base)
+        m = machines[p["machine"]]
         out.append(dict(name=p["name"], items=items,
+                        machine=dict(id=m["id"], name=m["name"], bed_w=m["bed_w"], bed_h=m["bed_h"]),
                         layers=[dict(color=l.color, enabled=l.enabled, show=l.show) for l in st["layers"]]))
-    used = {l["color"] for p in out for l in p["layers"]}
-    params = {c: dict(speed=l.speed, power=l.power, passes=l.passes, name=l.name)
-              for c, l in layer_store.items() if c in used}
-    return dict(format="cutcam-project", version=1, app_version=APP_VERSION,
-                machine=dict(id=machine["id"], name=machine["name"], bed_w=machine["bed_w"],
-                             bed_h=machine["bed_h"]),
-                layer_params=params, active_plate=active, plates=out)
+    mparams = {}
+    for p in out:
+        mid = p["machine"]["id"]
+        used = {l["color"] for l in p["layers"]}
+        d = mparams.setdefault(mid, {})
+        for c, l in profiles[mid].items():
+            if c in used:
+                d[c] = dict(speed=l.speed, power=l.power, passes=l.passes, name=l.name)
+    return dict(format="cutcam-project", version=2, app_version=APP_VERSION,
+                machine_params=mparams, active_plate=active, plates=out)
 
 
 def project_from_dict(d):
@@ -1020,13 +1026,21 @@ def project_from_dict(d):
                               bool(it.get("locked", False))))
         layers = [Layer(l["color"], bool(l.get("enabled", True)), show=bool(l.get("show", True)))
                   for l in p["layers"]]
-        plates.append(dict(name=p["name"], state=dict(items=items, layers=layers, sig=None)))
+        plates.append(dict(name=p["name"], state=dict(items=items, layers=layers, sig=None),
+                           machine=p.get("machine") or d.get("machine", {})))
     if not plates:
         raise ValueError("El proyecto no tiene camas.")
-    params = {c: dict(speed=int(v["speed"]), power=float(v["power"]), passes=int(v["passes"]),
-                      name=str(v.get("name", ""))) for c, v in d.get("layer_params", {}).items()}
+
+    def conv(dd):
+        return {c: dict(speed=int(v["speed"]), power=float(v["power"]), passes=int(v["passes"]),
+                        name=str(v.get("name", ""))) for c, v in dd.items()}
+    if "machine_params" in d:                                   # versión 2: por máquina
+        mparams = {mid: conv(v) for mid, v in d["machine_params"].items()}
+    else:                                                       # versión 1: una sola máquina
+        mid = d.get("machine", {}).get("id", "")
+        mparams = {mid: conv(d.get("layer_params", {}))}
     active = min(max(int(d.get("active_plate", 0)), 0), len(plates) - 1)
-    return plates, active, params, d.get("machine", {})
+    return plates, active, mparams
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -2612,6 +2626,7 @@ class MachinesDialog(QtWidgets.QDialog):
         g = QtWidgets.QGroupBox("Datos de la máquina")
         f = QtWidgets.QFormLayout(g)
         self.name = QtWidgets.QLineEdit()
+        self.name.setPlaceholderText("Ej.: Falcon taller")
         self.w = QtWidgets.QDoubleSpinBox(minimum=10, maximum=3000, suffix=" mm")
         self.h = QtWidgets.QDoubleSpinBox(minimum=10, maximum=3000, suffix=" mm")
         self.smax = QtWidgets.QSpinBox(minimum=1, maximum=100000)
@@ -2625,8 +2640,10 @@ class MachinesDialog(QtWidgets.QDialog):
         f.addRow("Potencia máxima S ($30):", self.smax)
         f.addRow("Velocidad de viaje:", self.rapid)
         f.addRow("Baudios:", self.baud)
-        nota = QtWidgets.QLabel("El origen (0,0) es la esquina inferior izquierda. Cada máquina guarda "
-                                "sus propios parámetros de capas.")
+        nota = QtWidgets.QLabel("Ponle un nombre propio a cada máquina (por ejemplo «Falcon taller» y "
+                                "«Falcon casa») para distinguir equipos del mismo modelo. Cada máquina "
+                                "guarda sus propios parámetros de capas. El origen (0,0) es la esquina "
+                                "inferior izquierda.")
         nota.setWordWrap(True)
         nota.setEnabled(False)
         f.addRow(nota)
@@ -2650,7 +2667,7 @@ class MachinesDialog(QtWidgets.QDialog):
         self.lst.blockSignals(True)
         self.lst.clear()
         for m in self.ms:
-            self.lst.addItem(m["name"] + ("   (activa)" if m["id"] == self.active else ""))
+            self.lst.addItem(m["name"] + ("   (esta cama)" if m["id"] == self.active else ""))
         self.lst.blockSignals(False)
         idx = sel if sel is not None else next(
             (i for i, m in enumerate(self.ms) if m["id"] == self.active), 0)
@@ -2679,7 +2696,7 @@ class MachinesDialog(QtWidgets.QDialog):
                  smax=self.smax.value(), rapid=self.rapid.value(), baud=int(self.baud.currentText()))
         it = self.lst.item(self._cur)
         if it:
-            it.setText(m["name"] + ("   (activa)" if m["id"] == self.active else ""))
+            it.setText(m["name"] + ("   (esta cama)" if m["id"] == self.active else ""))
 
     def _new_id(self):
         import uuid
@@ -2781,12 +2798,37 @@ class MainWindow(QtWidgets.QMainWindow):
         trow.addWidget(self.plate_tabs)
         trow.addWidget(b_new)
         trow.addStretch(1)
+        mrow = QtWidgets.QHBoxLayout()
+        mrow.setContentsMargins(6, 2, 6, 2)
+        lbl = QtWidgets.QLabel("Máquina de esta cama: ")
+        self.lbl_plate_machine = lbl
+        fb = lbl.font()
+        fb.setBold(True)
+        lbl.setFont(fb)
+        self.cmb_machine = QtWidgets.QComboBox()
+        self.cmb_machine.setMinimumWidth(200)
+        self.cmb_machine.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        self.cmb_machine.setToolTip("Máquina de la cama activa: define el área de trabajo, la potencia "
+                                    "máxima y los perfiles de capa.\nCada cama puede usar una máquina "
+                                    "distinta; el G-code de cada cama se genera para la suya.")
+        self.cmb_machine.currentIndexChanged.connect(self.switch_machine)
+        b_m = QtWidgets.QToolButton()
+        b_m.setText("⚙")
+        b_m.setAutoRaise(True)
+        b_m.setToolTip("Gestionar máquinas: agregar, renombrar, duplicar, eliminar")
+        b_m.clicked.connect(self.open_settings)
+        mrow.addWidget(lbl)
+        mrow.addWidget(self.cmb_machine)
+        mrow.addWidget(b_m)
+        mrow.addStretch(1)
         cv.addLayout(trow)
+        cv.addLayout(mrow)
         cv.addWidget(self.canvas, 1)
         self.setCentralWidget(central)
-        self.plates = [dict(name="Cama 1", state=None, undo=None, undo_i=-1)]
+        self.plates = [dict(name="Cama 1", state=None, undo=None, undo_i=-1, machine=self.cfg.active_id)]
         self.plate_i = 0
         self.plate_tabs.addTab("Cama 1")
+        self._fill_machine_combo()
         self.plate_tabs.currentChanged.connect(self.switch_plate)
         self.plate_tabs.tabCloseRequested.connect(self.close_plate)
         self.plate_tabs.tabMoved.connect(self._plate_moved)
@@ -2938,29 +2980,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return sa
         tabs.addTab(scrolled(self._build_layers_tab()), "Diseño y capas")
         tabs.addTab(scrolled(self._build_laser_tab()), "Láser")
-        top = QtWidgets.QWidget()
-        tv = QtWidgets.QVBoxLayout(top)
-        tv.setContentsMargins(0, 0, 0, 0)
-        mh = QtWidgets.QHBoxLayout()
-        lbl = QtWidgets.QLabel("Máquina:")
-        fb = lbl.font()
-        fb.setBold(True)
-        lbl.setFont(fb)
-        self.cmb_machine = QtWidgets.QComboBox()
-        self.cmb_machine.setToolTip("Máquina (cama) activa: define el área de trabajo, la potencia "
-                                    "máxima y los perfiles de capa. El G-code se genera para ella.")
-        self.cmb_machine.currentIndexChanged.connect(self.switch_machine)
-        b = QtWidgets.QToolButton()
-        b.setText("⚙")
-        b.setToolTip("Gestionar máquinas (agregar, editar, duplicar, eliminar)")
-        b.clicked.connect(self.open_settings)
-        mh.addWidget(lbl)
-        mh.addWidget(self.cmb_machine, 1)
-        mh.addWidget(b)
-        tv.addLayout(mh)
-        tv.addWidget(tabs, 1)
-        self._fill_machine_combo()
-        dock.setWidget(top)
+        dock.setWidget(tabs)
         dock.setMinimumWidth(430)
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
 
@@ -3752,15 +3772,51 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cmb_machine.blockSignals(False)
 
     def switch_machine(self, idx):
+        """Cambia la máquina de la cama activa."""
         mid = self.cmb_machine.itemData(idx)
         if not mid or mid == self.cfg.active_id:
             return
+        self._activate_machine(mid, fit=True)
+        self.plates[self.plate_i]["machine"] = mid
+        self._refresh_plate_labels()
+        self._mark_dirty()
+        self.log(f"{self.plates[self.plate_i]['name']}: máquina {self.cfg.machine()['name']} "
+                 f"({self.cfg.bed_w:g} × {self.cfg.bed_h:g} mm).")
+
+    def _machine_by_id(self, mid):
+        return next((m for m in self.cfg.machines() if m["id"] == mid), None)
+
+    def _plate_machine_id(self, i):
+        mid = self.plates[i].get("machine")
+        return mid if self._machine_by_id(mid) else self.cfg.active_id
+
+    def _activate_machine(self, mid, fit=False):
+        """Pone 'mid' como máquina activa: perfiles de capa, cama dibujada y selector."""
+        if mid == self.cfg.active_id:
+            return
+        old = (self.cfg.bed_w, self.cfg.bed_h)
         self.save_layer_profiles()
         self.cfg.set_active(mid)
         self._load_machine_profiles()
-        self.after_machine_change()
-        self.log(f"Máquina activa: {self.cfg.machine()['name']} "
-                 f"({self.cfg.bed_w:g} × {self.cfg.bed_h:g} mm).")
+        self.draw_bed()
+        if fit or old != (self.cfg.bed_w, self.cfg.bed_h):
+            self.fit_view()
+        self._fill_machine_combo()
+        self.update_estimate()
+        self._update_color_buttons()
+
+    def _profiles_of(self, mid):
+        """Perfiles de capa {color: Layer} de una máquina cualquiera."""
+        if mid == self.cfg.active_id:
+            return self.layer_store
+        out = {}
+        for c, d in self.cfg.get_json(f"layer_profiles_{mid}", {}).items():
+            try:
+                out[c] = Layer(c, True, int(d["speed"]), float(d["power"]), int(d["passes"]),
+                               True, str(d.get("name", "")))
+            except (KeyError, TypeError, ValueError):
+                pass
+        return out
 
     def _load_machine_profiles(self):
         """Carga los parámetros de capa guardados para la máquina activa."""
@@ -3784,6 +3840,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fit_view()
         self._fill_machine_combo()
         self.update_estimate()
+        if hasattr(self, "plates"):
+            self._refresh_plate_labels()
 
     def open_settings(self):
         old = self.cfg.active_id
@@ -3793,6 +3851,11 @@ class MainWindow(QtWidgets.QMainWindow):
             d.save()
             if self.cfg.active_id != old:
                 self._load_machine_profiles()
+            ids = {m["id"] for m in self.cfg.machines()}
+            for p in self.plates:                      # camas con máquinas eliminadas
+                if p.get("machine") not in ids:
+                    p["machine"] = self.cfg.active_id
+            self.plates[self.plate_i]["machine"] = self.cfg.active_id
             self.after_machine_change()
 
     # ───────────────────────── diseño ─────────────────────────
@@ -3857,7 +3920,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     else path + PROJECT_EXT
         self._save_current_plate()
         try:
-            data = project_to_dict(self.plates, self.plate_i, self.layer_store, self.cfg.machine())
+            mids = {self._plate_machine_id(i) for i in range(len(self.plates))}
+            for i in range(len(self.plates)):
+                self.plates[i]["machine"] = self._plate_machine_id(i)
+            data = project_to_dict(self.plates, self.plate_i,
+                                   {m: self._profiles_of(m) for m in mids},
+                                   {m: self._machine_by_id(m) for m in mids})
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
@@ -3889,43 +3957,62 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            plates, active, params, machine = project_from_dict(data)
+            plates, active, mparams = project_from_dict(data)
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo abrir el proyecto:\n{e}")
             return
-        # máquina con la que se preparó
-        ids = [m["id"] for m in self.cfg.machines()]
-        if machine.get("id") in ids and machine["id"] != self.cfg.active_id:
-            self.save_layer_profiles()
-            self.cfg.set_active(machine["id"])
-            self._load_machine_profiles()
-            self.after_machine_change()
-            self.log(f"Máquina cambiada a {self.cfg.machine()['name']} (la del proyecto).")
-        elif machine.get("id") not in ids:
-            self.log(f"⚠ El proyecto se preparó para «{machine.get('name', '?')}», que no existe aquí. "
-                     f"Se abre con {self.cfg.machine()['name']}.")
-        # parámetros de capa: los del proyecto o los actuales de la máquina
-        diff = [c for c, p in params.items() if c in self.layer_store and
-                (self.layer_store[c].speed, self.layer_store[c].power, self.layer_store[c].passes) !=
-                (p["speed"], p["power"], p["passes"])]
+        # máquina de cada cama
+        ids = {m["id"] for m in self.cfg.machines()}
+        missing = set()
+        remap = {}
+        for p in plates:
+            pm = p.get("machine") or {}
+            mid = pm.get("id")
+            if mid not in ids:
+                missing.add(pm.get("name", "?"))
+                remap[mid] = self.cfg.active_id
+                p["machine_id"] = self.cfg.active_id
+            else:
+                p["machine_id"] = mid
+        for name in missing:
+            self.log(f"⚠ La máquina «{name}» del proyecto no existe aquí; esas camas usan "
+                     f"{self.cfg.machine()['name']}.")
+        # parámetros de capa guardados frente a los actuales de cada máquina
+        self.save_layer_profiles()
+        diffs = []
+        for mid, params in mparams.items():
+            local_mid = remap.get(mid, mid)
+            if local_mid not in ids:
+                continue
+            cur = self._profiles_of(local_mid)
+            for c, p in params.items():
+                if c in cur and (cur[c].speed, cur[c].power, cur[c].passes) != (p["speed"], p["power"], p["passes"]):
+                    diffs.append(f"{self._machine_by_id(local_mid)['name']}: {self.layer_label(c)}")
         use_project = True
-        if diff:
-            nums = ", ".join(self.layer_label(c) for c in diff)
+        if diffs:
             r = QtWidgets.QMessageBox.question(
                 self, "Parámetros de capas",
-                f"Algunas capas tienen parámetros distintos a los actuales de la máquina ({nums}).\n\n"
-                "Sí: usar los guardados en el proyecto (repetir el corte tal cual).\n"
-                "No: usar los parámetros actuales de la máquina.")
+                "Algunas capas tienen parámetros distintos a los actuales:\n  " + "\n  ".join(diffs[:12]) +
+                "\n\nSí: usar los guardados en el proyecto (repetir el corte tal cual).\n"
+                "No: usar los parámetros actuales de cada máquina.")
             use_project = r == QtWidgets.QMessageBox.Yes
-        for c, p in params.items():
-            if use_project or c not in self.layer_store:
-                lay = self.layer_store.setdefault(c, Layer(c))
-                lay.speed, lay.power, lay.passes = p["speed"], p["power"], p["passes"]
-                if p.get("name"):
-                    lay.name = p["name"]
-        self.save_layer_profiles()
+        for mid, params in mparams.items():
+            local_mid = remap.get(mid, mid)
+            if local_mid not in ids:
+                continue
+            store = self._profiles_of(local_mid)
+            for c, p in params.items():
+                if use_project or c not in store:
+                    lay = store.setdefault(c, Layer(c))
+                    lay.speed, lay.power, lay.passes = p["speed"], p["power"], p["passes"]
+                    if p.get("name"):
+                        lay.name = p["name"]
+            self.cfg.set_json(f"layer_profiles_{local_mid}", {
+                c: dict(speed=l.speed, power=l.power, passes=l.passes, name=l.name) for c, l in store.items()})
+        self._activate_machine(plates[active]["machine_id"], fit=True)
         # camas
-        self.plates = [dict(name=p["name"], state=p["state"], undo=None, undo_i=-1) for p in plates]
+        self.plates = [dict(name=p["name"], state=p["state"], undo=None, undo_i=-1,
+                            machine=p["machine_id"]) for p in plates]
         self.plate_tabs.blockSignals(True)
         while self.plate_tabs.count():
             self.plate_tabs.removeTab(0)
@@ -4848,8 +4935,15 @@ class MainWindow(QtWidgets.QMainWindow):
         return f"{p['name']}  ({n})" if n else p["name"]
 
     def _refresh_plate_labels(self):
+        if hasattr(self, "lbl_plate_machine"):
+            self.lbl_plate_machine.setText(f"Máquina de «{self.plates[self.plate_i]['name']}»: ")
         for i in range(len(self.plates)):
             self.plate_tabs.setTabText(i, self._plate_label(i))
+            m = self._machine_by_id(self._plate_machine_id(i))
+            if m:
+                self.plate_tabs.setTabToolTip(
+                    i, f"Máquina: {m['name']} ({m['bed_w']:g} × {m['bed_h']:g} mm)\n"
+                       "Doble clic para renombrar la cama")
 
     def switch_plate(self, i):
         if i < 0 or i == self.plate_i or i >= len(self.plates):
@@ -4857,6 +4951,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._save_current_plate()
         self.plate_i = i
         p = self.plates[i]
+        self._activate_machine(self._plate_machine_id(i))
         st = p["state"] or dict(items=[], layers=[], sig=None)
         self._restore(st, shared_params=True)
         self.sync_layers()
@@ -4876,7 +4971,9 @@ class MainWindow(QtWidgets.QMainWindow):
         names = {p["name"] for p in self.plates}
         while f"Cama {n}" in names:
             n += 1
-        self.plates.append(dict(name=name or f"Cama {n}", state=None, undo=None, undo_i=-1))
+        # la cama nueva usa la máquina de la cama desde la que se creó
+        self.plates.append(dict(name=name or f"Cama {n}", state=None, undo=None, undo_i=-1,
+                                machine=self.plates[self.plate_i].get("machine", self.cfg.active_id)))
         self.plate_tabs.addTab(self.plates[-1]["name"])
         self.plate_tabs.setCurrentIndex(len(self.plates) - 1)
         self._mark_dirty()
@@ -4940,15 +5037,17 @@ class MainWindow(QtWidgets.QMainWindow):
             it.setPos(*pos)
             items.append(it)
         layers = []
+        store = self._profiles_of(self._plate_machine_id(i))
         for l in st["layers"]:
-            base = self.layer_store.get(l.color, l)
+            base = store.get(l.color, l)
             layers.append(Layer(l.color, l.enabled, base.speed, base.power, base.passes, l.show, base.name))
         return build_job(items, layers)
 
-    def _write_gcode(self, job, path, plate_name):
-        lines = generate_gcode(job, self.cfg.smax, (0.0, 0.0), (0.0, 0.0))
-        lines.insert(6, f"; Machine: {self.cfg.machine()['name']} "
-                        f"({self.cfg.bed_w:g} x {self.cfg.bed_h:g} mm), bed: {plate_name}")
+    def _write_gcode(self, job, path, plate_name, machine=None):
+        m = machine or self.cfg.machine()
+        lines = generate_gcode(job, int(m["smax"]), (0.0, 0.0), (0.0, 0.0))
+        lines.insert(6, f"; Machine: {m['name']} ({float(m['bed_w']):g} x {float(m['bed_h']):g} mm), "
+                        f"bed: {plate_name}")
         with open(path, "w", encoding="ascii", errors="ignore") as f:
             f.write("\n".join(lines) + "\n")
         return len(lines)
@@ -4966,14 +5065,15 @@ class MainWindow(QtWidgets.QMainWindow):
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Carpeta donde guardar los G-code")
         if not folder:
             return
-        m = self._safe(self.cfg.machine()["name"])
         for k, (i, job) in enumerate(jobs, 1):
             name = self.plates[i]["name"]
-            path = os.path.join(folder, f"{k:02d}_{m}_{self._safe(name)}.gcode")
-            n = self._write_gcode(job, path, name)
+            mach = self._machine_by_id(self._plate_machine_id(i))
+            path = os.path.join(folder, f"{k:02d}_{self._safe(mach['name'])}_{self._safe(name)}.gcode")
+            n = self._write_gcode(job, path, name, mach)
             self.log(f"G-code guardado: {path} ({n} líneas)")
         QtWidgets.QMessageBox.information(
             self, APP_NAME, f"Se exportaron {len(jobs)} archivos (uno por cama) en:\n{folder}\n\n"
+            "Cada archivo lleva en su nombre la máquina de su cama.\n"
             "Recuerda: la Falcon lee el .gcode más reciente de la tarjeta; copia uno a la vez.")
 
     def open_preview(self):

@@ -63,24 +63,26 @@ Para repetir un corte más adelante:
 - Los proyectos `.laserpy` guardados con versiones anteriores se siguen abriendo. Al guardarlos se proponen como `.cutcam`.
 - El título de la ventana muestra un **•** cuando hay cambios sin guardar. Al cerrar o abrir otro proyecto, CutCAM te ofrece guardarlos.
 
-## Varias camas para la misma máquina (como las placas de un slicer)
+## Camas y máquinas (como las placas e impresoras de un slicer)
 
 Encima del lienzo hay **pestañas de camas**: Cama 1, Cama 2… Pulsa **＋ Nueva cama** o **Ctrl+T** para agregar una.
-- Cada cama guarda **su propio diseño** y su propio historial de deshacer.
-- Todas usan **la misma máquina y los mismos parámetros de capas**. Si cambias la velocidad del rojo en una cama, cambia en todas.
-- *Mostrar*, *Salida* y el orden de las capas sí son propios de cada cama.
-- La pestaña indica cuántos objetos tiene. Doble clic para renombrarla (por ejemplo, "Llaveros"). Arrástrala para cambiar el orden. La ✕ la cierra.
-- **Exportar G-code (Ctrl+E):** exporta la cama activa con su nombre.
-- **Archivo → Exportar todas las camas (Ctrl+Shift+E):** genera un archivo por cama en la carpeta que elijas, numerados en orden: `01_…_Cama_1.gcode`, `02_…_Llaveros.gcode`…
-- Flujo típico: preparas todas las camas, cortas la primera, y cuando termina copias o envías la siguiente, sin volver a cargar ni a configurar nada.
+- Cada cama guarda **su propio diseño**, su historial de deshacer y su *Mostrar*, *Salida* y orden de capas.
+- **Cada cama tiene su máquina.** Debajo de las pestañas está **Máquina de «Cama N»**, que muestra y cambia la máquina de la cama activa.
+  - Al cambiar de pestaña, el lienzo pasa a la cama y a los parámetros de capa de esa máquina.
+  - Una **cama nueva empieza con la máquina de la cama desde la que la creaste**.
+  - La máquina de cada cama aparece al pasar el ratón sobre su pestaña.
+- La pestaña indica cuántos objetos tiene. Doble clic para renombrarla, arrastrar para ordenarla, ✕ para cerrarla.
+- **Exportar G-code (Ctrl+E):** exporta la cama activa para su máquina.
+- **Archivo → Exportar todas las camas (Ctrl+Shift+E):** un archivo por cama, cada uno con la potencia y los parámetros de su máquina, y con el nombre de la máquina en el archivo: `01_Falcon_taller_Cama_1.gcode`, `02_K40_CO2_Llaveros.gcode`…
+- Flujo típico: preparas todas las camas, cortas la primera y, cuando termina, envías la siguiente, sin volver a cargar ni a configurar nada.
 
-## Varias máquinas
+### Máquinas
 
-Como el selector de impresoras de un slicer, arriba del panel derecho está **Máquina:**, con la máquina activa:
-- La máquina activa define el **tamaño de la cama**, la **potencia máxima** (S de `$30`), la velocidad de viaje y los baudios.
-- **Cada máquina guarda sus propios parámetros de capas.** El rojo puede cortar a 400 mm/min en la Falcon y a 1200 en otra máquina.
-- **Exportar G-code** genera el archivo para la máquina activa y sugiere su nombre.
-- Con **⚙** (o Herramientas → Máquinas) puedes agregar, editar, duplicar (con sus perfiles) o eliminar máquinas.
+Con **⚙** (junto al selector de máquina, o Herramientas → Máquinas) puedes agregar, editar, duplicar o eliminar máquinas.
+- Cada máquina tiene **su nombre propio**. Así puedes distinguir equipos del mismo modelo, por ejemplo «Falcon taller» y «Falcon casa».
+- También tiene su **tamaño de cama**, su **potencia máxima** (S de `$30`), su velocidad de viaje y sus baudios.
+- **Cada máquina guarda sus propios parámetros de capas.** El rojo puede cortar a 400 mm/min en una y a 1200 en otra.
+- El proyecto `.cutcam` guarda la máquina de cada cama y los parámetros de cada máquina.
 
 ## Dibujar en el área de trabajo
 
