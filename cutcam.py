@@ -38,7 +38,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -3555,6 +3555,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def apply_theme(self, dark, save=False):
         app = QtWidgets.QApplication.instance()
         self.dark = bool(dark)
+        tb = getattr(app, "_cutcam_titlebar", None)
+        if tb is None:
+            tb = app._cutcam_titlebar = TitleBarTheme()
+            app.installEventFilter(tb)
+        tb.dark = self.dark
+        QtCore.QTimer.singleShot(0, tb.apply_all)
         DesignItem.dark = self.dark
         app.setStyle("Fusion")
         if self.dark:
@@ -5994,6 +6000,52 @@ def migrate_linux_launcher():
         os.remove(old)
     except OSError:
         pass
+
+
+def set_titlebar_dark(win, dark):
+    """Pone clara u oscura la barra de título de una ventana, según el tema de CutCAM.
+    Windows 10/11: atributo DWM de modo oscuro. Linux X11: pista _GTK_THEME_VARIANT para el
+    gestor de ventanas (GNOME y similares). En Wayland la barra la dibuja el sistema."""
+    try:
+        wid = int(win.winId())
+    except Exception:
+        return
+    if os.name == "nt":
+        import ctypes
+        val = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.windll.dwmapi
+        for attr in (20, 19):          # DWMWA_USE_IMMERSIVE_DARK_MODE (19 en Windows 10 antiguos)
+            if dwm.DwmSetWindowAttribute(wid, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+        # que Windows redibuje el marco ya mismo
+        ctypes.windll.user32.SetWindowPos(wid, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)
+    elif sys.platform.startswith("linux") and QtGui.QGuiApplication.platformName() == "xcb":
+        import shutil
+        import subprocess
+        if shutil.which("xprop"):
+            subprocess.Popen(["xprop", "-id", str(wid), "-f", "_GTK_THEME_VARIANT", "8u", "-set",
+                              "_GTK_THEME_VARIANT", "dark" if dark else "light"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class TitleBarTheme(QtCore.QObject):
+    """Aplica el tema a la barra de título de cada ventana o diálogo que se abre."""
+
+    def __init__(self, dark=False):
+        super().__init__()
+        self.dark = dark
+
+    def apply_all(self):
+        for w in QtWidgets.QApplication.topLevelWidgets():
+            if w.isWindow() and w.isVisible() and w.windowType() in (Qt.Window, Qt.Dialog) \
+                    and w.graphicsProxyWidget() is None:
+                set_titlebar_dark(w, self.dark)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Show and isinstance(obj, QtWidgets.QWidget) and obj.isWindow() \
+                and obj.windowType() in (Qt.Window, Qt.Dialog) and obj.graphicsProxyWidget() is None:
+            set_titlebar_dark(obj, self.dark)
+        return False
 
 
 def main():
