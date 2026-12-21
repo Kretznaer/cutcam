@@ -38,7 +38,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -3854,56 +3854,73 @@ class MainWindow(QtWidgets.QMainWindow):
         self.set_tool("select")
 
     def check_updates(self):
-        """Actualiza el programa con 'git pull' si se instaló clonando el repositorio."""
-        import subprocess
+        """Actualiza el programa con 'git pull' si se instaló clonando el repositorio.
+        Todo el trabajo (git, pip) corre en segundo plano para que la ventana no se congele."""
         d = os.path.dirname(os.path.abspath(__file__))
         if not os.path.isdir(os.path.join(d, ".git")):
             QtWidgets.QMessageBox.information(
                 self, APP_NAME, "Esta copia no se instaló desde git, así que no se puede "
                 "actualizar automáticamente.\nInstálala con 'git clone' (ver README.md).")
             return
-
-        nowin = {"creationflags": 0x08000000} if os.name == "nt" else {}   # sin ventanas de consola en Windows
-
-        def git(*args):
-            return subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=60, **nowin)
-        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            r = git("fetch")
-            if r.returncode != 0:
-                raise RuntimeError(r.stderr.strip() or "git fetch falló")
-            behind = git("rev-list", "--count", "HEAD..@{u}").stdout.strip()
-        except Exception as e:
-            QtWidgets.QApplication.restoreOverrideCursor()
-            QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo consultar el repositorio:\n{e}")
+        if getattr(self, "_upd", None) is not None:
             return
-        QtWidgets.QApplication.restoreOverrideCursor()
-        if behind in ("", "0"):
-            QtWidgets.QMessageBox.information(self, APP_NAME,
-                                              f"Ya tienes la última versión ({APP_VERSION}).")
+        self._upd_dialog("Buscando actualizaciones…")
+        self._upd = UpdateWorker(d, "check")
+        self._upd.progress.connect(self._upd_progress)
+        self._upd.done.connect(self._upd_checked)
+        self._upd.start()
+
+    def _upd_dialog(self, text):
+        dlg = QtWidgets.QProgressDialog(text, None, 0, 0, self)
+        dlg.setWindowTitle(APP_NAME)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setCancelButton(None)
+        dlg.setMinimumWidth(380)
+        dlg.show()
+        self._upd_dlg = dlg
+
+    def _upd_progress(self, text):
+        if getattr(self, "_upd_dlg", None) is not None:
+            self._upd_dlg.setLabelText(text)
+        self.statusBar().showMessage(text)
+
+    def _upd_close(self):
+        if getattr(self, "_upd_dlg", None) is not None:
+            self._upd_dlg.close()
+            self._upd_dlg = None
+        if getattr(self, "_upd", None) is not None:
+            self._upd.wait(2000)
+            self._upd = None
+        self.statusBar().clearMessage()
+
+    def _upd_checked(self, ok, info):
+        d = self._upd.repo
+        self._upd_close()
+        if not ok:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo consultar el repositorio:\n{info}")
             return
-        log = git("log", "--oneline", "HEAD..@{u}").stdout.strip()
+        behind, log = info
+        if behind == 0:
+            QtWidgets.QMessageBox.information(self, APP_NAME, f"Ya tienes la última versión ({APP_VERSION}).")
+            return
         r = QtWidgets.QMessageBox.question(
             self, APP_NAME, f"Hay {behind} cambio(s) nuevo(s):\n\n{log[:1500]}\n\n¿Actualizar ahora?")
         if r != QtWidgets.QMessageBox.Yes:
             return
-        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            p = git("pull", "--ff-only")
-            ok = p.returncode == 0
-            msg = p.stdout + p.stderr
-            if ok:
-                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r",
-                                os.path.join(d, "requirements.txt")], timeout=600, **nowin)
-                # quita de las librerías lo que CutCAM no usa (si una actualización lo reinstaló)
-                subprocess.run([sys.executable, os.path.join(d, "aligerar.py")], timeout=600, **nowin)
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        self._upd_dialog("Descargando la nueva versión…")
+        self._upd = UpdateWorker(d, "install")
+        self._upd.progress.connect(self._upd_progress)
+        self._upd.done.connect(self._upd_installed)
+        self._upd.start()
+
+    def _upd_installed(self, ok, info):
+        self._upd_close()
         if ok:
-            QtWidgets.QMessageBox.information(self, APP_NAME,
-                                              "Actualizado. Cierra el programa y vuelve a abrirlo para usar la nueva versión.")
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, "Actualizado. Cierra el programa y vuelve a abrirlo para usar la nueva versión.")
         else:
-            QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo actualizar:\n{msg}")
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo actualizar:\n{info}")
 
     def open_calibration(self):
         if getattr(self, "_calib", None) is not None:
@@ -6000,6 +6017,66 @@ def migrate_linux_launcher():
         os.remove(old)
     except OSError:
         pass
+
+
+class UpdateWorker(QtCore.QThread):
+    """Busca o instala actualizaciones en segundo plano (git y pip), sin congelar la ventana.
+    Solo reinstala librerías si cambió requirements.txt desde la última vez."""
+    progress = pyqtSignal(str)
+    done = pyqtSignal(bool, object)
+
+    def __init__(self, repo, mode):
+        super().__init__()
+        self.repo, self.mode = repo, mode
+
+    def _run(self, args, timeout=600):
+        import subprocess
+        kw = {"creationflags": 0x08000000} if os.name == "nt" else {}   # sin ventanas de consola
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kw)
+
+    def git(self, *args):
+        return self._run(["git", "-C", self.repo, *args], timeout=120)
+
+    def run(self):
+        try:
+            if self.mode == "check":
+                r = self.git("fetch", "--quiet")
+                if r.returncode != 0:
+                    raise RuntimeError(r.stderr.strip() or "git fetch falló")
+                behind = self.git("rev-list", "--count", "HEAD..@{u}").stdout.strip()
+                behind = int(behind) if behind.isdigit() else 0
+                log = self.git("log", "--oneline", "HEAD..@{u}").stdout.strip() if behind else ""
+                self.done.emit(True, (behind, log))
+                return
+            p = self.git("pull", "--ff-only", "--quiet")
+            if p.returncode != 0:
+                raise RuntimeError((p.stdout + p.stderr).strip() or "git pull falló")
+            req = os.path.join(self.repo, "requirements.txt")
+            mark = os.path.join(sys.prefix, ".cutcam_requirements")
+            try:
+                cur = open(req, encoding="utf-8").read()
+            except OSError:
+                cur = ""
+            try:
+                prev = open(mark, encoding="utf-8").read()
+            except OSError:
+                prev = None
+            if cur and cur != prev:
+                self.progress.emit("Actualizando librerías… (puede tardar unos minutos)")
+                r = self._run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                               "-r", req], timeout=1200)
+                if r.returncode != 0:
+                    raise RuntimeError(r.stderr.strip()[-1500:] or "pip falló")
+                try:
+                    with open(mark, "w", encoding="utf-8") as f:
+                        f.write(cur)
+                except OSError:
+                    pass
+                self.progress.emit("Aligerando la instalación…")
+                self._run([sys.executable, os.path.join(self.repo, "aligerar.py")], timeout=600)
+            self.done.emit(True, None)
+        except Exception as e:
+            self.done.emit(False, str(e))
 
 
 def set_titlebar_dark(win, dark):
