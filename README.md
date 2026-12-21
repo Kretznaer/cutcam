@@ -61,19 +61,6 @@ Para repetir un corte más adelante:
 - Los proyectos `.laserpy` guardados con versiones anteriores se siguen abriendo. Al guardarlos se proponen como `.cutcam`.
 - El título de la ventana muestra un **•** cuando hay cambios sin guardar. Al cerrar o abrir otro proyecto, CutCAM te ofrece guardarlos.
 
-## Deshacer y rehacer
-
-**Ctrl+Z** deshace y **Ctrl+Y** (o Ctrl+Shift+Z) rehace. También están en la barra superior y en el menú Editar.
-
-Cubre todo lo que cambia el diseño: importar, dibujar, mover, escalar, rotar, cortar, agrupar, borrar, cambiar colores y cambiar los parámetros de capas e imágenes. Guarda hasta 100 pasos.
-
-## Reglas
-
-El lienzo tiene una regla horizontal (X) arriba y una vertical (Y) a la izquierda, en milímetros:
-- El **0,0 es la esquina inferior izquierda** de la cama, y la Y crece hacia arriba.
-- Siguen el zoom y el desplazamiento.
-- Una marca roja indica la posición del cursor.
-
 ## Varias camas para la misma máquina (como las placas de un slicer)
 
 Encima del lienzo hay **pestañas de camas**: Cama 1, Cama 2… Pulsa **＋ Nueva cama** o **Ctrl+T** para agregar una.
@@ -117,36 +104,6 @@ Como el selector de impresoras de un slicer, arriba del panel derecho está **M�
 - Elige el color con el que se dibuja.
 - Si hay objetos seleccionados, los pasa a ese color, es decir, a esa capa.
 
-## Seleccionar trazos y capas
-
-**Selección:**
-- Cada trazo del archivo importado (cada elemento del SVG, entidad del DXF o trazo del PDF/AI) es un objeto propio.
-- Un clic sobre la línea selecciona solo ese trazo. Hacer clic en el interior vacío de una figura no selecciona nada.
-- Arrastra un rectángulo para seleccionar varios, o usa Ctrl+clic.
-- **Ctrl+A** selecciona todo.
-
-**Agrupar (Ctrl+G) y Desagrupar (Ctrl+Shift+G):**
-- Agrupar une los objetos seleccionados en uno solo.
-- Desagrupar separa un nivel: un grupo pasa a sus objetos, y un objeto con varios contornos (por ejemplo, un texto) pasa a contornos sueltos.
-- Los archivos con más de 4000 objetos se importan agrupados.
-
-**Paleta de capas** (abajo, como en LightBurn). Los 20 cuadros están numerados del 00 al 19:
-- Clic en un color: asigna esa capa a los trazos seleccionados. También es el color con el que se dibuja.
-- El número está subrayado en las capas que se usan en la cama actual. Un punto (•) indica que la capa tiene nombre.
-- **Nombre de la capa:** con clic derecho → *Cambiar nombre…*, o en el diálogo de parámetros, puedes ponerle un nombre como "MDF 3 mm corte" o "Acrílico grabado" para recordar para qué la calibraste.
-  - El nombre aparece en la tabla de capas ("02 · MDF 3 mm corte") y al pasar el ratón sobre el cuadro, junto con su velocidad, potencia y pasadas.
-  - Se guarda con los parámetros, así que sigue ahí al cerrar y volver a abrir el programa. Es propio de cada máquina.
-- Doble clic o clic derecho: parámetros de la capa (velocidad, potencia, pasadas, mostrar, salida).
-- En la tabla de capas, **arrastra la celda del color** hacia arriba o abajo para cambiar el orden de ejecución. Doble clic en el color abre los parámetros. **Seleccionar trazos** marca en el lienzo todos los trazos de la capa elegida.
-- **Los parámetros de cada color se guardan solos**, apenas los cambias, en la tabla o en el diálogo de la capa. Quedan como predeterminados para siempre: al cerrar y abrir CutCAM, o al asignar ese color a otro trazo, ya vienen puestos.
-- Los ajustes de grabado de imagen también se recuerdan: una imagen nueva toma los últimos que usaste.
-
-### Mostrar y Salida
-
-En la tabla de capas:
-- **Mostrar:** oculta o muestra en el lienzo los trazos de ese color. Ocultos no se ven ni se pueden seleccionar, pero **siguen saliendo al láser** si *Salida* está marcada.
-- **Salida:** si está desmarcada, esa capa no se envía al láser ni se exporta. En el lienzo se dibuja punteada.
-
 ## Vista previa (Ctrl+P)
 
 Abre una ventana aparte con el trabajo tal como lo recorrerá el láser:
@@ -180,10 +137,6 @@ En el panel *Objeto seleccionado*:
 - Todo funciona también con varios objetos seleccionados a la vez: se escalan, mueven y rotan como un conjunto.
 
 Funciona igual con vectores e imágenes.
-
-## Unidades de velocidad
-
-Abajo a la derecha (*Velocidad en:*) se cambia entre **mm/min** y **mm/s**. La elección se recuerda.
 
 ## Calibración
 
@@ -235,12 +188,6 @@ Pasos:
 2. Enciende la máquina con el cabezal en el origen (esquina inferior izquierda).
 3. Primer pulso: encuadre. Segundo pulso: corte.
 
-## Cómo corta
-
-- Primero las figuras interiores y después el contorno exterior, para que la pieza no se suelte antes de tiempo.
-- Ordena los trazos por cercanía para reducir los desplazamientos en vacío.
-- Usa `M4` (potencia dinámica) en modo láser `$32=1`. Al conectar, el programa lee `$30` y `$32` de la máquina y avisa si el modo láser está desactivado.
-
 ## Notas
 
 - **DXF desde AutoCAD:**
@@ -259,10 +206,7 @@ Pasos:
 - Prueba velocidad y potencia en un retazo antes de cortar la pieza real.
 - Usa siempre gafas para láser de 450 nm y ventilación, y no dejes la máquina sola mientras trabaja.
 
-## Pendiente para próximas versiones
+## Actualizaciones futuras
 
 - Relleno de áreas vectoriales
 - Biblioteca de materiales
-- Guardar y abrir proyectos
-- Test de potencia y velocidad
-- Texto directo en el lienzo
