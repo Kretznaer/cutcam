@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.8.1"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -303,6 +303,7 @@ class Layer:
     power: float = 100.0   # %
     passes: int = 1
     show: bool = True      # visible en el lienzo (no afecta a la salida)
+    name: str = ""         # nombre para identificar la calibración (p. ej. "MDF 3 mm corte")
 
 
 class Config:
@@ -2452,7 +2453,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for c, d in self.cfg.get_json(f"layer_profiles_{self.cfg.active_id}", {}).items():
             try:
                 self.layer_store[c] = Layer(c, True, int(d["speed"]), float(d["power"]),
-                                            int(d["passes"]))
+                                            int(d["passes"]), True, str(d.get("name", "")))
             except (KeyError, TypeError, ValueError):
                 pass
 
@@ -2693,14 +2694,17 @@ class MainWindow(QtWidgets.QMainWindow):
         v2 = QtWidgets.QVBoxLayout(g2)
         self.tbl = LayerTable(0, 6)
         self.tbl.sig_row_moved.connect(self.move_layer_to)
-        self.tbl.setHorizontalHeaderLabels(["Color", "Mostrar", "Salida", "Velocidad", "Potencia %", "Pasadas"])
+        self.tbl.setHorizontalHeaderLabels(["Capa", "Mostrar", "Salida", "Velocidad", "Pot. %", "Pas."])
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.tbl.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         hh = self.tbl.horizontalHeader()
-        hh.setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)      # número y nombre
         for col in (1, 2):
             hh.setSectionResizeMode(col, QtWidgets.QHeaderView.ResizeToContents)
+        for col, wdt in ((3, 118), (4, 66), (5, 46)):
+            hh.setSectionResizeMode(col, QtWidgets.QHeaderView.Fixed)
+            hh.resizeSection(col, wdt)
         v2.addWidget(self.tbl)
         h = QtWidgets.QHBoxLayout()
         bs = QtWidgets.QPushButton("Seleccionar trazos de la capa")
@@ -3003,6 +3007,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sel = self.selected_items()
         img = sel[0] if len(sel) == 1 and isinstance(sel[0], ImageItem) else None
         self._config_speed_spin(self.img_speed, img.settings.speed if img else 3000)
+        self._update_color_buttons()
         self.log(f"Velocidades en {unit}.")
 
     # ───────────────────────── tema ─────────────────────────
@@ -3115,7 +3120,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.color_buttons = {}
         for i, c in enumerate(self.PALETTE):
             b = QtWidgets.QToolButton()
-            b.setFixedSize(30, 24)
+            b.setFixedSize(34, 24)
             b.setText(f"{i:02d}")
             b.setToolTip(f"Capa {i:02d}  {c}\n"
                          "Clic: asigna esta capa a los trazos seleccionados (y es el color de dibujo)\n"
@@ -3137,9 +3142,32 @@ class MainWindow(QtWidgets.QMainWindow):
                     return True
         return super().eventFilter(obj, ev)
 
+    def layer_label(self, color, with_hex=False):
+        """'02 · MDF 3 mm corte' (número de la paleta + nombre)."""
+        idx = self.PALETTE.index(color) if color in self.PALETTE else -1
+        lay = self.layer_store.get(color)
+        name = lay.name if lay and lay.name else ""
+        num = f"{idx:02d}" if idx >= 0 else color
+        if name:
+            return f"{num} · {name}"
+        return f"{num}  {color}" if (with_hex and idx >= 0) else num
+
+    def rename_layer(self, color):
+        lay = self.layer_for(color)
+        name, ok = QtWidgets.QInputDialog.getText(
+            self, "Nombre de la capa", f"Nombre para la capa {self.layer_label(color)}\n"
+            "(por ejemplo: MDF 3 mm corte, Acrílico grabado…):", text=lay.name)
+        if ok:
+            lay.name = name.strip()
+            self.layer_store[color] = lay
+            self.save_layer_profiles()
+            self.rebuild_layer_table()
+            self._update_color_buttons()
+
     def palette_menu(self, color, btn):
         m = QtWidgets.QMenu(self)
         m.addAction("Parámetros de la capa…", lambda: self.edit_layer(color))
+        m.addAction("Cambiar nombre…", lambda: self.rename_layer(color))
         m.addAction("Seleccionar sus trazos", lambda: self.select_layer(color))
         m.addAction("Asignar a la selección", lambda: self.pick_color(color))
         m.exec_(btn.mapToGlobal(QtCore.QPoint(0, 0)))
@@ -3156,6 +3184,8 @@ class MainWindow(QtWidgets.QMainWindow):
         idx = self.PALETTE.index(color) if color in self.PALETTE else -1
         d.setWindowTitle(f"Capa {idx:02d}  {color}" if idx >= 0 else f"Capa {color}")
         f = QtWidgets.QFormLayout(d)
+        nm = QtWidgets.QLineEdit(lay.name)
+        nm.setPlaceholderText("Ej.: MDF 3 mm corte")
         sw = QtWidgets.QLabel()
         sw.setFixedHeight(18)
         sw.setStyleSheet(f"background:{color}; border-radius:3px;")
@@ -3168,6 +3198,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ps = QtWidgets.QSpinBox(minimum=1, maximum=50, value=lay.passes)
         n = sum(1 for it in self.design_items() if color in it.layers)
         f.addRow(sw)
+        f.addRow("Nombre:", nm)
         f.addRow(sh)
         f.addRow(en)
         f.addRow("Velocidad:", sp)
@@ -3186,6 +3217,7 @@ class MainWindow(QtWidgets.QMainWindow):
             lay.speed = self.sp_from_disp(sp.value())
             lay.power = pw.value()
             lay.passes = ps.value()
+            lay.name = nm.text().strip()
             self.layer_store[color] = lay
             self.save_layer_profiles()
             self.apply_layer_visibility()
@@ -3196,6 +3228,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     it.hidden_colors.add(color)
                 it.update()
             self.rebuild_layer_table()
+            self._update_color_buttons()
             self.on_items_changed()
 
     def _update_palette_marks(self):
@@ -3213,13 +3246,24 @@ class MainWindow(QtWidgets.QMainWindow):
                     selc.update(it.layers.keys())
         except Exception:
             pass
-        for c, b in self.color_buttons.items():
+        for i, (c, b) in enumerate(self.color_buttons.items()):
             on = c == self.current_color or c in selc
             txt = "white" if QtGui.QColor(c).lightness() < 140 else "black"
-            # número visible solo en las capas que se están usando (como en LightBurn)
-            b.setStyleSheet(f"background:{c}; color:{txt if c in used else c}; font-size:9px; "
-                            f"font-weight:bold; border:{3 if on else 1}px solid "
-                            f"{sel_border if on else '#888'}; border-radius:3px;")
+            lay = self.layer_store.get(c)
+            named = bool(lay and lay.name)
+            # número siempre visible; subrayado = capa en uso en esta cama; '•' = tiene nombre
+            b.setText(f"{i:02d}" + ("•" if named else ""))
+            b.setStyleSheet(f"background:{c}; color:{txt}; font-size:9px; font-weight:bold; "
+                            f"text-decoration:{'underline' if c in used else 'none'}; "
+                            f"border:{3 if on else 1}px solid {sel_border if on else '#888'}; "
+                            f"border-radius:3px;")
+            tip = [f"<b>Capa {i:02d}</b>" + (f" — {lay.name}" if named else "") + f"  <tt>{c}</tt>"]
+            if lay:
+                tip.append(f"{self.sp_to_disp(lay.speed):g} {self.speed_unit} · {lay.power:g} % · "
+                           f"{lay.passes} pasada(s)")
+            tip.append("<i>Clic: asignar a la selección · Doble clic: parámetros · "
+                       "Clic derecho: nombre y más</i>")
+            b.setToolTip("<br>".join(tip))
 
     def pick_color(self, color):
         self.current_color = color
@@ -3389,7 +3433,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.layer_store = {}
         for c, d in self.cfg.get_json(f"layer_profiles_{self.cfg.active_id}", {}).items():
             try:
-                self.layer_store[c] = Layer(c, True, int(d["speed"]), float(d["power"]), int(d["passes"]))
+                self.layer_store[c] = Layer(c, True, int(d["speed"]), float(d["power"]), int(d["passes"]),
+                                            True, str(d.get("name", "")))
             except (KeyError, TypeError, ValueError):
                 pass
         new = []
@@ -3534,7 +3579,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tbl.setRowCount(0)
         self.tbl.setRowCount(len(self.layers))
         for r, lay in enumerate(self.layers):
-            sw = QtWidgets.QTableWidgetItem(lay.color)
+            sw = QtWidgets.QTableWidgetItem(self.layer_label(lay.color, with_hex=True))
+            sw.setToolTip(f"{self.layer_label(lay.color, True)}\n"
+                          "Arrastra para reordenar · doble clic: parámetros y nombre")
             sw.setBackground(QtGui.QColor(lay.color))
             sw.setForeground(QtGui.QColor("white" if QtGui.QColor(lay.color).lightness() < 128 else "black"))
             sw.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -3552,6 +3599,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 hl.addWidget(cb)
                 self.tbl.setCellWidget(r, col, cell)
             sp = self.make_speed_spin(lay.speed)
+            sp.setMinimumWidth(0)
             sp.valueChanged.connect(lambda v, l=lay: self._set_layer(l, "speed", self.sp_from_disp(v)))
             self.tbl.setCellWidget(r, 3, sp)
             sp = QtWidgets.QDoubleSpinBox(minimum=0, maximum=100, decimals=1, value=lay.power)
@@ -3566,7 +3614,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for l in self.layers:
             self.layer_store[l.color] = l
         self.cfg.set_json(f"layer_profiles_{self.cfg.active_id}", {
-            c: dict(speed=l.speed, power=l.power, passes=l.passes)
+            c: dict(speed=l.speed, power=l.power, passes=l.passes, name=l.name)
             for c, l in self.layer_store.items()})
 
     def apply_layer_visibility(self):
@@ -3582,6 +3630,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if attr != "enabled":
             self.save_layer_profiles()
+            self._update_color_buttons()
         if attr == "enabled":
             for it in self.design_items():
                 if value:
@@ -4155,7 +4204,7 @@ class MainWindow(QtWidgets.QMainWindow):
         layers = []
         for l in st["layers"]:
             base = self.layer_store.get(l.color, l)
-            layers.append(Layer(l.color, l.enabled, base.speed, base.power, base.passes, l.show))
+            layers.append(Layer(l.color, l.enabled, base.speed, base.power, base.passes, l.show, base.name))
         return build_job(items, layers)
 
     def _write_gcode(self, job, path, plate_name):

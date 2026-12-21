@@ -117,9 +117,12 @@ Como el selector de impresoras de un slicer, arriba del panel derecho está **M�
 - Desagrupar separa un nivel: un grupo pasa a sus objetos, y un objeto con varios contornos (por ejemplo, un texto) pasa a contornos sueltos.
 - Los archivos con más de 4000 objetos se importan agrupados.
 
-**Paleta de capas** (abajo, como en LightBurn):
+**Paleta de capas** (abajo, como en LightBurn). Los 20 cuadros están numerados del 00 al 19:
 - Clic en un color: asigna esa capa a los trazos seleccionados. También es el color con el que se dibuja.
-- Las capas que están en uso muestran su número.
+- El número está subrayado en las capas que se usan en la cama actual. Un punto (•) indica que la capa tiene nombre.
+- **Nombre de la capa:** con clic derecho → *Cambiar nombre…*, o en el diálogo de parámetros, puedes ponerle un nombre como "MDF 3 mm corte" o "Acrílico grabado" para recordar para qué la calibraste.
+  - El nombre aparece en la tabla de capas ("02 · MDF 3 mm corte") y al pasar el ratón sobre el cuadro, junto con su velocidad, potencia y pasadas.
+  - Se guarda con los parámetros, así que sigue ahí al cerrar y volver a abrir el programa. Es propio de cada máquina.
 - Doble clic o clic derecho: parámetros de la capa (velocidad, potencia, pasadas, mostrar, salida).
 - En la tabla de capas, **arrastra la celda del color** hacia arriba o abajo para cambiar el orden de ejecución. Doble clic en el color abre los parámetros. **Seleccionar trazos** marca en el lienzo todos los trazos de la capa elegida.
 - **Los parámetros de cada color se guardan solos**, apenas los cambias, en la tabla o en el diálogo de la capa. Quedan como predeterminados para siempre: al cerrar y abrir LaserPy, o al asignar ese color a otro trazo, ya vienen puestos.
