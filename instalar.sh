@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Instalador de LaserPy para Linux (Ubuntu, Linux Mint, Debian, Fedora...)
+# Instalador de CutCAM para Linux (Ubuntu, Linux Mint, Debian, Fedora...)
 # Uso:  bash instalar.sh
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
-echo "== Instalando LaserPy en $DIR =="
+echo "== Instalando CutCAM en $DIR =="
 
 # 1. Paquetes del sistema (venv y librerías que Qt necesita para mostrar ventanas)
 if command -v apt-get >/dev/null; then
@@ -20,20 +20,22 @@ python3 -m venv "$DIR/.venv"
 "$DIR/.venv/bin/pip" install -r "$DIR/requirements.txt"
 
 # 3. Lanzador
-cat > "$DIR/laserpy.sh" <<EOF
+cat > "$DIR/cutcam.sh" <<EOF
 #!/usr/bin/env bash
-exec "$DIR/.venv/bin/python" "$DIR/laserpy.py" "\$@"
+exec "$DIR/.venv/bin/python" "$DIR/cutcam.py" "\$@"
 EOF
-chmod +x "$DIR/laserpy.sh"
+chmod +x "$DIR/cutcam.sh"
+rm -f "$DIR/laserpy.sh"
 
 # 4. Acceso en el menú de aplicaciones
 mkdir -p "$HOME/.local/share/applications"
-cat > "$HOME/.local/share/applications/laserpy.desktop" <<EOF
+rm -f "$HOME/.local/share/applications/laserpy.desktop"
+cat > "$HOME/.local/share/applications/cutcam.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=LaserPy
-Comment=Corte y grabado láser (GRBL)
-Exec=$DIR/laserpy.sh %F
+Name=CutCAM
+Comment=CAM y control para corte y grabado láser (GRBL)
+Exec=$DIR/cutcam.sh %F
 Icon=applications-graphics
 Terminal=false
 Categories=Graphics;Engineering;
@@ -49,4 +51,4 @@ if ! id -nG "$USER" | grep -qw dialout; then
 fi
 
 echo ""
-echo "Listo. Abre LaserPy desde el menú de aplicaciones o con: $DIR/laserpy.sh"
+echo "Listo. Abre CutCAM desde el menú de aplicaciones o con: $DIR/cutcam.sh"

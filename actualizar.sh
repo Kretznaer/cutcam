@@ -9,4 +9,4 @@ if [ -x "$DIR/.venv/bin/pip" ]; then
 else
     bash "$DIR/instalar.sh"
 fi
-echo "LaserPy actualizado."
+echo "CutCAM actualizado."

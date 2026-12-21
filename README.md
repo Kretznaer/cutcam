@@ -1,4 +1,6 @@
-# LaserPy
+# CutCAM
+
+*Software CAM y de control para corte y grabado láser (GRBL).*
 
 Programa propio para cortar, marcar y grabar imágenes con láseres GRBL, pensado para la **Creality Falcon 5W**.
 
@@ -8,7 +10,7 @@ Requiere Python 3.8 o superior.
 
 ```bash
 pip install -r requirements.txt
-python3 laserpy.py
+python3 cutcam.py
 ```
 
 **Linux:** para poder usar el puerto USB, agrega tu usuario al grupo `dialout` y cierra e inicia sesión:
@@ -24,13 +26,13 @@ El láser aparecerá como `/dev/ttyUSB0` o `/dev/ttyACM0`.
 ## Instalar desde Git y actualizar
 
 ```bash
-git clone https://github.com/Kretznaer/laserpy.git
-cd laserpy
+git clone https://github.com/Kretznaer/cutcam.git
+cd cutcam
 bash instalar.sh
 ```
 
 Para recibir los cambios nuevos tienes dos opciones:
-- En el programa, entra a **Herramientas → Buscar actualizaciones**. Revisa si hay cambios, te los muestra y los instala; luego reinicias LaserPy.
+- En el programa, entra a **Herramientas → Buscar actualizaciones**. Revisa si hay cambios, te los muestra y los instala; luego reinicias CutCAM.
 - En la terminal, ejecuta `bash actualizar.sh`.
 
 Los archivos de prueba están en `ejemplos/`.
@@ -48,15 +50,16 @@ Los archivos de prueba están en `ejemplos/`.
    - **Iniciar** arranca el trabajo.
 5. **DETENER** frena el movimiento y apaga el láser al instante.
 
-## Guardar el trabajo (proyecto .laserpy)
+## Guardar el trabajo (proyecto .cutcam)
 
 Para repetir un corte más adelante:
-- **Archivo → Guardar proyecto (Ctrl+S)** guarda todo en un solo archivo `.laserpy`: todas las camas con sus nombres, los diseños e imágenes (con su posición, escala y ajustes de grabado), el orden de las capas con *Mostrar* y *Salida*, y los parámetros y nombres de las capas usadas.
+- **Archivo → Guardar proyecto (Ctrl+S)** guarda todo en un solo archivo `.cutcam`: todas las camas con sus nombres, los diseños e imágenes (con su posición, escala y ajustes de grabado), el orden de las capas con *Mostrar* y *Salida*, y los parámetros y nombres de las capas usadas.
 - **Guardar como… (Ctrl+Shift+S)** guarda una copia con otro nombre.
 - Se abre con **Abrir… (Ctrl+O)** o arrastrándolo a la ventana.
   - Si la máquina del proyecto existe, se activa sola.
   - Si desde entonces recalibraste alguna capa, te pregunta si usar los parámetros guardados en el proyecto (repetir el corte tal cual) o los actuales de la máquina.
-- El título de la ventana muestra un **•** cuando hay cambios sin guardar. Al cerrar o abrir otro proyecto, LaserPy te ofrece guardarlos.
+- Los proyectos `.laserpy` guardados con versiones anteriores se siguen abriendo. Al guardarlos se proponen como `.cutcam`.
+- El título de la ventana muestra un **•** cuando hay cambios sin guardar. Al cerrar o abrir otro proyecto, CutCAM te ofrece guardarlos.
 
 ## Deshacer y rehacer
 
@@ -135,7 +138,7 @@ Como el selector de impresoras de un slicer, arriba del panel derecho está **M�
   - Se guarda con los parámetros, así que sigue ahí al cerrar y volver a abrir el programa. Es propio de cada máquina.
 - Doble clic o clic derecho: parámetros de la capa (velocidad, potencia, pasadas, mostrar, salida).
 - En la tabla de capas, **arrastra la celda del color** hacia arriba o abajo para cambiar el orden de ejecución. Doble clic en el color abre los parámetros. **Seleccionar trazos** marca en el lienzo todos los trazos de la capa elegida.
-- **Los parámetros de cada color se guardan solos**, apenas los cambias, en la tabla o en el diálogo de la capa. Quedan como predeterminados para siempre: al cerrar y abrir LaserPy, o al asignar ese color a otro trazo, ya vienen puestos.
+- **Los parámetros de cada color se guardan solos**, apenas los cambias, en la tabla o en el diálogo de la capa. Quedan como predeterminados para siempre: al cerrar y abrir CutCAM, o al asignar ese color a otro trazo, ya vienen puestos.
 - Los ajustes de grabado de imagen también se recuerdan: una imagen nueva toma los últimos que usaste.
 
 ### Mostrar y Salida
