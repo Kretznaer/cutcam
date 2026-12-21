@@ -5,3 +5,4 @@ laserpy.sh
 cutcam.sh
 *.gcode
 *.nc
+cutcam.bat

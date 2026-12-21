@@ -26,34 +26,64 @@ Programa para cortar, marcar y grabar imágenes con láseres que usan controlado
 
 ## Instalación
 
-Requiere Python 3.8 o superior.
+CutCAM funciona en **Linux** y **Windows**. Necesita Python 3.8 o superior y Git. Todavía no se ha probado en macOS.
+
+### Linux
+
+1. Instala Git si no lo tienes (en Ubuntu, Linux Mint o Pop!_OS: `sudo apt install git`).
+2. Descarga e instala CutCAM:
+
+   ```bash
+   git clone https://github.com/Kretznaer/cutcam.git
+   cd cutcam
+   bash instalar.sh
+   ```
+
+   El instalador:
+   - instala los paquetes del sistema que hacen falta;
+   - crea un entorno de Python propio en la carpeta `.venv`;
+   - agrega **CutCAM** al menú de aplicaciones;
+   - da permiso a tu usuario para usar el puerto USB (grupo `dialout`).
+3. **Cierra sesión y vuelve a entrar** (o reinicia) para que el permiso del puerto USB tenga efecto.
+4. Abre CutCAM desde el menú de aplicaciones. El láser aparecerá como `/dev/ttyUSB0` o `/dev/ttyACM0`.
+
+**Actualizar en Linux:** en el programa, **Herramientas → Buscar actualizaciones**, o en la terminal, dentro de la carpeta `cutcam`:
+
+```bash
+bash actualizar.sh
+```
+
+### Windows (10 y 11)
+
+1. Instala **Python** desde [python.org](https://www.python.org/downloads/). Durante la instalación marca la casilla **«Add python.exe to PATH»**.
+2. Instala **Git para Windows** desde [git-scm.com](https://git-scm.com/download/win).
+3. Abre **Símbolo del sistema** o **PowerShell** y descarga CutCAM:
+
+   ```bat
+   git clone https://github.com/Kretznaer/cutcam.git
+   cd cutcam
+   instalar.bat
+   ```
+
+   También puedes abrir la carpeta `cutcam` en el Explorador y hacer **doble clic en `instalar.bat`**.
+
+   El instalador crea un entorno de Python propio en la carpeta `.venv` y pone un acceso directo de **CutCAM** en el escritorio y en el menú Inicio.
+4. Abre CutCAM desde el acceso directo. El láser aparecerá como un puerto **COM** (COM3, COM4…). Si no aparece ninguno, instala el driver **CH340**.
+
+**Actualizar en Windows:** en el programa, **Herramientas → Buscar actualizaciones**, o doble clic en **`actualizar.bat`**.
+
+> Las actualizaciones automáticas solo funcionan si descargaste CutCAM con `git clone`. Si bajaste el ZIP desde GitHub, tendrás que descargarlo de nuevo para cada versión.
+
+### Instalación manual (Linux o Windows)
+
+Si prefieres no usar los instaladores:
 
 ```bash
 pip install -r requirements.txt
-python3 cutcam.py
+python cutcam.py
 ```
 
-**Linux:** para poder usar el puerto USB, agrega tu usuario al grupo `dialout` y cierra e inicia sesión:
-
-```bash
-sudo usermod -aG dialout $USER
-```
-
-El láser aparecerá como `/dev/ttyUSB0` o `/dev/ttyACM0`.
-
-**Windows:** si no aparece ningún puerto COM, instala el driver CH340.
-
-## Instalar desde Git y actualizar
-
-```bash
-git clone https://github.com/Kretznaer/cutcam.git
-cd cutcam
-bash instalar.sh
-```
-
-Para recibir los cambios nuevos tienes dos opciones:
-- En el programa, entra a **Herramientas → Buscar actualizaciones**. Revisa si hay cambios, te los muestra y los instala; luego reinicias CutCAM.
-- En la terminal, ejecuta `bash actualizar.sh`.
+En Linux usa `python3` en lugar de `python`.
 
 Los archivos de prueba están en `ejemplos/`.
 
