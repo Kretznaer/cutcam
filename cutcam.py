@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -1122,6 +1122,18 @@ class DesignItem(QtWidgets.QGraphicsItem):
             self._shape_cache = (key, st.createStroke(full))
         return self._shape_cache[1]
 
+    def apply_affine(self, M, c):
+        """Aplica la matriz 2×2 M (rotación/simetría) alrededor del punto c de la cama
+        y la incorpora a la geometría (el objeto queda sin transformación de escala)."""
+        c = np.asarray(c, dtype=float)
+        sh = [(col, [(p - c) @ M.T + c for p in polys]) for col, polys in self.scene_shapes()]
+        mn = np.vstack([p for _, ps in sh for p in ps]).min(axis=0)
+        self.set_shapes([(col, [p - mn for p in ps]) for col, ps in sh])
+        self.setTransform(QtGui.QTransform())
+        self.setPos(mn[0], mn[1])
+        if self.on_change:
+            self.on_change()
+
     def rotate90(self):
         """Gira 90° antihorario conservando la esquina inferior izquierda en la cama."""
         r0 = self.scene_rect()
@@ -1301,6 +1313,48 @@ class ImageItem(QtWidgets.QGraphicsItem):
         self.moveBy(r0.left() - r1.left(), r0.top() - r1.top())
         self.dirty = True
         self.refresh()
+
+    def rotate_about(self, angle, c):
+        """Gira la imagen 'angle' grados (antihorario) alrededor del punto c de la cama."""
+        from PIL import Image
+        a = angle % 360
+        r0 = self.scene_rect()
+        p = np.array([r0.center().x(), r0.center().y()])
+        if abs(a % 90) < 1e-9:
+            for _ in range(int(round(a / 90)) % 4):
+                self.rotate90()
+        else:
+            w, h = r0.width(), r0.height()
+            k = max(self.src.width / max(w, 1e-6), self.src.height / max(h, 1e-6))   # px por mm
+            img = self.src.resize((max(1, int(round(w * k))), max(1, int(round(h * k)))), Image.LANCZOS)
+            img = img.rotate(a, resample=Image.BICUBIC, expand=True, fillcolor=255)
+            self.src = img
+            self._set_rect(img.width / k, img.height / k)
+            self.setTransform(QtGui.QTransform())
+        t = math.radians(angle)
+        R = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]])
+        q = (p - c) @ R.T + c
+        r1 = self.scene_rect()
+        self.moveBy(q[0] - r1.center().x(), q[1] - r1.center().y())
+        self.dirty = True
+        self.refresh()
+        if self.on_change:
+            self.on_change()
+
+    def mirror(self, horizontal, c):
+        """Simetría horizontal (espejo izquierda-derecha) o vertical, respecto al punto c."""
+        from PIL import Image
+        T = getattr(Image, "Transpose", Image)
+        self.src = self.src.transpose(T.FLIP_LEFT_RIGHT if horizontal else T.FLIP_TOP_BOTTOM)
+        r = self.scene_rect()
+        if horizontal:
+            self.moveBy(2 * c[0] - 2 * r.center().x(), 0)
+        else:
+            self.moveBy(0, 2 * c[1] - 2 * r.center().y())
+        self.dirty = True
+        self.refresh()
+        if self.on_change:
+            self.on_change()
 
     def refresh(self):
         """Reprocesa la imagen con los ajustes y el tamaño actuales."""
@@ -2040,6 +2094,89 @@ class PreviewDialog(QtWidgets.QDialog):
         super().closeEvent(e)
 
 
+def make_tool_icon(kind, size=24):
+    """Íconos sencillos dibujados con QPainter (no dependen de archivos)."""
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    ink = QtGui.QColor("#7a7a7a")
+    acc = QtGui.QColor("#1e88e5")
+    pen = QtGui.QPen(ink, 2)
+    p.setPen(pen)
+    s = size
+    if kind.startswith("align_"):
+        m = kind[6:]
+        p.setBrush(acc)
+        p.setPen(Qt.NoPen)
+        if m in ("left", "hcenter", "right"):
+            bars = [(14, 5), (9, 13)]          # (largo, y)
+            for L, y in bars:
+                x = {"left": 4, "hcenter": (s - L) / 2, "right": s - 4 - L}[m]
+                p.drawRect(QtCore.QRectF(x, y, L, 5))
+            p.setPen(QtGui.QPen(ink, 2))
+            x = {"left": 3, "hcenter": s / 2, "right": s - 3}[m]
+            p.drawLine(QtCore.QPointF(x, 2), QtCore.QPointF(x, s - 2))
+        else:
+            bars = [(14, 5), (9, 13)]          # (largo, x)
+            for L, x in bars:
+                y = {"top": 4, "vcenter": (s - L) / 2, "bottom": s - 4 - L}[m]
+                p.drawRect(QtCore.QRectF(x, y, 5, L))
+            p.setPen(QtGui.QPen(ink, 2))
+            y = {"top": 3, "vcenter": s / 2, "bottom": s - 3}[m]
+            p.drawLine(QtCore.QPointF(2, y), QtCore.QPointF(s - 2, y))
+    elif kind in ("dist_h", "dist_v"):
+        p.setBrush(acc)
+        p.setPen(Qt.NoPen)
+        for i in range(3):
+            if kind == "dist_h":
+                p.drawRect(QtCore.QRectF(3 + i * 7, 6, 4, 12))
+            else:
+                p.drawRect(QtCore.QRectF(6, 3 + i * 7, 12, 4))
+    elif kind in ("rot_ccw", "rot_cw", "rot_180"):
+        p.setBrush(Qt.NoBrush)
+        rect = QtCore.QRectF(5, 5, s - 10, s - 10)
+        ccw = kind != "rot_cw"
+        start, span = (90, 270) if kind == "rot_ccw" else ((90, -270) if kind == "rot_cw" else (0, 180))
+        p.drawArc(rect, int(start * 16), int(span * 16))
+        # punta de flecha al final del arco, en la dirección del giro
+        e = math.radians(start + span)
+        cx, cy, rr = s / 2, s / 2, (s - 10) / 2
+        P = np.array([cx + rr * math.cos(e), cy - rr * math.sin(e)])
+        t = np.array([-math.sin(e), -math.cos(e)]) if ccw else np.array([math.sin(e), math.cos(e)])
+        n = np.array([-t[1], t[0]])
+        pts = [P + t * 4.5, P - t * 2 + n * 4, P - t * 2 - n * 4]
+        p.setPen(Qt.NoPen)
+        p.setBrush(ink)
+        p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*q) for q in pts]))
+        if kind == "rot_180":
+            f = p.font()
+            f.setPixelSize(9)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(ink)
+            p.drawText(QtCore.QRectF(0, 9, s, s - 9), Qt.AlignCenter, "180")
+    elif kind in ("flip_h", "flip_v"):
+        p.setBrush(acc)
+        p.setPen(Qt.NoPen)
+        if kind == "flip_h":
+            p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(10, 5), QtCore.QPointF(10, 19), QtCore.QPointF(3, 19)]))
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QtGui.QPen(acc, 1.5))
+            p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(14, 5), QtCore.QPointF(14, 19), QtCore.QPointF(21, 19)]))
+            p.setPen(QtGui.QPen(ink, 1.5, Qt.DashLine))
+            p.drawLine(QtCore.QPointF(12, 2), QtCore.QPointF(12, 22))
+        else:
+            p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(5, 10), QtCore.QPointF(19, 10), QtCore.QPointF(19, 3)]))
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QtGui.QPen(acc, 1.5))
+            p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(5, 14), QtCore.QPointF(19, 14), QtCore.QPointF(19, 21)]))
+            p.setPen(QtGui.QPen(ink, 1.5, Qt.DashLine))
+            p.drawLine(QtCore.QPointF(2, 12), QtCore.QPointF(22, 12))
+    p.end()
+    return QtGui.QIcon(pm)
+
+
 class Ruler(QtWidgets.QWidget):
     """Regla en milímetros pegada al borde del lienzo (origen abajo a la izquierda)."""
     SIZE = 22
@@ -2586,6 +2723,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._build_toolbar()
         self._build_tool_palette()
+        self._build_transform_palette()
         self._build_color_palette()
         self._build_side_panel()
         self._build_console()
@@ -2665,7 +2803,10 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "Agrupar", self.group_selected, None, "Ctrl+G", True)
         act(m, "Desagrupar", self.ungroup_selected, None, "Ctrl+Shift+G", True)
         m.addSeparator()
-        act(m, "Rotar 90°", self.rotate_selected, None, "Ctrl+R")
+        act(m, "Rotar 90° antihorario", lambda: self.rotate_selection(90), None, None)
+        act(m, "Rotar 90° horario", lambda: self.rotate_selection(-90), None, None)
+        act(m, "Simetría horizontal", lambda: self.mirror_selection(True), None, None)
+        act(m, "Simetría vertical", lambda: self.mirror_selection(False), None, None)
         act(m, "Centrar en la cama", self.center_selected, None, None)
         tb.addSeparator()
 
@@ -2766,7 +2907,7 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda v: self.sp_sy.setValue(v) if self.chk_lock.isChecked() else None)
         lock_changed(self.chk_lock.isChecked())
         b_rot = QtWidgets.QPushButton("Rotar 90°")
-        b_rot.clicked.connect(self.rotate_selected)
+        b_rot.clicked.connect(lambda: self.rotate_selection(90))
         f.addWidget(b_rot, 4, 0, 1, 2)
         self.lbl_obj = QtWidgets.QLabel("—")
         f.addWidget(self.lbl_obj, 4, 2, 1, 2)
@@ -3917,6 +4058,150 @@ class MainWindow(QtWidgets.QMainWindow):
             c = self.selection_rect(sel).center()
             for it in sel:
                 it.moveBy(self.cfg.bed_w / 2 - c.x(), self.cfg.bed_h / 2 - c.y())
+
+    def _step(self, fn, *a):
+        """Ejecuta una acción como un paso propio del historial de deshacer."""
+        self._undo_timer.stop()
+        self.push_undo()           # cierra lo pendiente antes de la acción
+        fn(*a)
+        self._undo_timer.stop()
+        self.push_undo()
+
+    def rotate_selection(self, angle):
+        self._step(self._rotate_selection, angle)
+
+    def mirror_selection(self, horizontal):
+        self._step(self._mirror_selection, horizontal)
+
+    def align_selection(self, mode):
+        self._step(self._align_selection, mode)
+
+    def distribute_selection(self, horizontal):
+        self._step(self._distribute_selection, horizontal)
+
+    def _rotate_selection(self, angle):
+        """Gira la selección 'angle' grados (positivo = antihorario) alrededor de su centro."""
+        sel = self.selected_items()
+        if not sel or abs(angle % 360) < 1e-9:
+            return
+        r = self.selection_rect(sel)
+        c = np.array([r.center().x(), r.center().y()])
+        t = math.radians(angle)
+        R = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]])
+        for it in sel:
+            if isinstance(it, ImageItem):
+                it.rotate_about(angle, c)
+            else:
+                it.apply_affine(R, c)
+        self.on_items_changed()
+        self.statusBar().showMessage(f"Rotado {angle:g}°", 2000)
+
+    def _mirror_selection(self, horizontal):
+        sel = self.selected_items()
+        if not sel:
+            return
+        r = self.selection_rect(sel)
+        c = np.array([r.center().x(), r.center().y()])
+        M = np.array([[-1.0, 0.0], [0.0, 1.0]]) if horizontal else np.array([[1.0, 0.0], [0.0, -1.0]])
+        for it in sel:
+            if isinstance(it, ImageItem):
+                it.mirror(horizontal, c)
+            else:
+                it.apply_affine(M, c)
+        self.on_items_changed()
+        self.statusBar().showMessage("Simetría " + ("horizontal" if horizontal else "vertical"), 2000)
+
+    def _align_selection(self, mode):
+        """mode: left, hcenter, right, bottom, vcenter, top. Con un objeto (o 'Cama') se alinea
+        a la cama; con varios, a los límites de la selección."""
+        sel = self.selected_items()
+        if not sel:
+            return
+        to_bed = self.cmb_align.currentIndex() == 1 or len(sel) == 1
+        T = QtCore.QRectF(0, 0, self.cfg.bed_w, self.cfg.bed_h) if to_bed else self.selection_rect(sel)
+        for it in sel:
+            r = it.scene_rect()
+            dx = dy = 0.0
+            if mode == "left":
+                dx = T.left() - r.left()
+            elif mode == "hcenter":
+                dx = T.center().x() - r.center().x()
+            elif mode == "right":
+                dx = T.right() - r.right()
+            elif mode == "bottom":
+                dy = T.top() - r.top()            # top() = Y mínima (abajo)
+            elif mode == "vcenter":
+                dy = T.center().y() - r.center().y()
+            elif mode == "top":
+                dy = T.bottom() - r.bottom()
+            it.moveBy(dx, dy)
+        self.on_items_changed()
+
+    def _distribute_selection(self, horizontal):
+        """Reparte los objetos con la misma separación entre ellos (mínimo 3)."""
+        sel = self.selected_items()
+        if len(sel) < 3:
+            self.statusBar().showMessage("Selecciona al menos 3 objetos para distribuir.", 3000)
+            return
+        key = (lambda it: it.scene_rect().left()) if horizontal else (lambda it: it.scene_rect().top())
+        sel = sorted(sel, key=key)
+        rs = [it.scene_rect() for it in sel]
+        if horizontal:
+            total = rs[-1].right() - rs[0].left()
+            gap = (total - sum(r.width() for r in rs)) / (len(rs) - 1)
+            x = rs[0].left()
+            for it, r in zip(sel, rs):
+                it.moveBy(x - r.left(), 0)
+                x += r.width() + gap
+        else:
+            total = rs[-1].bottom() - rs[0].top()
+            gap = (total - sum(r.height() for r in rs)) / (len(rs) - 1)
+            y = rs[0].top()
+            for it, r in zip(sel, rs):
+                it.moveBy(0, y - r.top())
+                y += r.height() + gap
+        self.on_items_changed()
+
+    def _build_transform_palette(self):
+        tb = QtWidgets.QToolBar("Alinear y transformar", self)
+        tb.setObjectName("align_transform")
+        tb.setIconSize(QtCore.QSize(22, 22))
+
+        def btn(kind, tip, slot, sc=None):
+            a = QtWidgets.QAction(make_tool_icon(kind), tip, self)
+            a.setToolTip(tip + (f"   [{sc}]" if sc else ""))
+            if sc:
+                a.setShortcut(sc)
+            a.triggered.connect(slot)
+            tb.addAction(a)
+            return a
+        tb.addWidget(QtWidgets.QLabel(" Alinear a: "))
+        self.cmb_align = QtWidgets.QComboBox()
+        self.cmb_align.addItems(["Selección", "Cama"])
+        self.cmb_align.setToolTip("Con un solo objeto siempre se alinea a la cama")
+        tb.addWidget(self.cmb_align)
+        for kind, tip in (("align_left", "Alinear a la izquierda"), ("align_hcenter", "Centrar horizontalmente"),
+                          ("align_right", "Alinear a la derecha"), ("align_top", "Alinear arriba"),
+                          ("align_vcenter", "Centrar verticalmente"), ("align_bottom", "Alinear abajo")):
+            btn(kind, tip, lambda _, m=kind[6:]: self.align_selection(m))
+        tb.addSeparator()
+        btn("dist_h", "Distribuir horizontalmente (misma separación)", lambda: self.distribute_selection(True))
+        btn("dist_v", "Distribuir verticalmente (misma separación)", lambda: self.distribute_selection(False))
+        tb.addSeparator()
+        tb.addWidget(QtWidgets.QLabel(" Rotar: "))
+        self.sp_angle = QtWidgets.QDoubleSpinBox(minimum=-360, maximum=360, decimals=1, value=45, suffix=" °")
+        self.sp_angle.setToolTip("Ángulo (positivo = antihorario). Escribe y pulsa Enter para rotar.")
+        self.sp_angle.setKeyboardTracking(False)
+        self.sp_angle.lineEdit().returnPressed.connect(lambda: self.rotate_selection(self.sp_angle.value()))
+        tb.addWidget(self.sp_angle)
+        btn("rot_ccw", "Rotar 90° antihorario", lambda: self.rotate_selection(90), "Ctrl+R")
+        btn("rot_cw", "Rotar 90° horario", lambda: self.rotate_selection(-90), "Ctrl+Shift+R")
+        btn("rot_180", "Rotar 180°", lambda: self.rotate_selection(180))
+        tb.addSeparator()
+        btn("flip_h", "Simetría horizontal (espejo izquierda ↔ derecha)", lambda: self.mirror_selection(True), "Ctrl+H")
+        btn("flip_v", "Simetría vertical (espejo arriba ↕ abajo)", lambda: self.mirror_selection(False), "Ctrl+J")
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(Qt.TopToolBarArea, tb)
 
     def rotate_selected(self):
         """Gira 90° antihorario la selección completa alrededor de su centro."""

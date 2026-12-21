@@ -2,7 +2,9 @@
 
 *Software CAM y de control para corte y grabado láser (GRBL).*
 
-Programa propio para cortar, marcar y grabar imágenes con láseres GRBL, pensado para la **Creality Falcon 5W**.
+Programa para cortar, marcar y grabar imágenes con láseres que usan controlador **GRBL**, como la mayoría de los láseres de diodo. Se configura para cualquier tamaño de cama y potencia máxima, y permite guardar varias máquinas.
+
+> **Estado de las pruebas:** por ahora CutCAM se está probando con una **Creality Falcon 5W**. En próximas versiones se probará con otras marcas y modelos de láser GRBL.
 
 ## Instalación
 
@@ -121,6 +123,21 @@ Funciona como las tijeras de Illustrator:
 
 Cada tramo queda como un objeto propio, así que puedes asignarle otra capa, borrarlo o moverlo.
 
+## Alinear y transformar
+
+Debajo de la barra principal está la paleta **Alinear y transformar**:
+- **Alinear:** izquierda, centro horizontal, derecha, arriba, centro vertical y abajo.
+  - Con *Alinear a: Selección*, los objetos se alinean a los bordes del conjunto seleccionado.
+  - Con *Cama*, se alinean a la cama. Con un solo objeto siempre se alinea a la cama, por ejemplo para centrarlo.
+- **Distribuir:** reparte 3 o más objetos con la misma separación, en horizontal o en vertical.
+- **Rotar:**
+  - A cualquier ángulo: escribe los grados y pulsa Enter. Positivo es antihorario.
+  - Botones de 90° antihorario (**Ctrl+R**), 90° horario (**Ctrl+Shift+R**) y 180°.
+  - La selección gira alrededor de su centro.
+- **Simetría (espejo):** horizontal, de izquierda a derecha (**Ctrl+H**), y vertical, de arriba a abajo (**Ctrl+J**).
+
+Todo funciona con trazos, grupos, varios objetos e imágenes, y cada acción se puede deshacer con Ctrl+Z.
+
 ## Escalar
 
 En el panel *Objeto seleccionado*:
@@ -166,7 +183,7 @@ Al seleccionar una imagen aparece el panel **Grabado de imagen**. En el lienzo l
 - **Umbral:** solo blanco y negro, ideal para logos.
 
 **Ajustes:**
-- **Intervalo:** distancia entre líneas. Con la Falcon 5W, 0.1 mm (≈254 DPI) es un buen punto de partida.
+- **Intervalo:** distancia entre líneas. En láseres de diodo de 5 W, 0.1 mm (≈254 DPI) es un buen punto de partida.
 - **Brillo, contraste e invertir:** para preparar la imagen sin salir del programa.
 - **Bidireccional:** graba en ida y vuelta, así tarda la mitad.
 - **Overscan:** distancia que el cabezal sigue de largo a cada lado de la línea para acelerar y frenar sin quemar más los bordes.
@@ -178,7 +195,7 @@ Al seleccionar una imagen aparece el panel **Grabado de imagen**. En el lienzo l
 
 ## Trabajar desde la tarjeta SD/TF (sin cable)
 
-**Exportar G-code** guarda el archivo listo para la tarjeta de la Falcon:
+**Exportar G-code** guarda el archivo listo para trabajar desde la tarjeta (probado con la Creality Falcon):
 - Usa **coordenadas absolutas**: el trabajo queda en la cama en la misma posición que en pantalla. Es lo que exige Creality para trabajar desde la tarjeta.
 - Escribe al inicio la línea `; Bounds: X… Y… to X… Y…`, en el mismo formato que LightBurn. Con ella la Falcon hace el **encuadre con el primer pulso** del botón y **corta con el segundo**.
 - Los comentarios van siempre en su propia línea, como los escribe LightBurn.
