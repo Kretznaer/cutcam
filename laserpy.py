@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.8.1"
+APP_VERSION = "0.9.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -942,6 +942,82 @@ class GrblLink(QtCore.QThread):
         st["wpos"] = wpos or [0, 0, 0]
         st["mpos"] = mpos or [0, 0, 0]
         self.sig_status.emit(st)
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  PROYECTO (.laserpy = JSON con todas las camas, imágenes en PNG base64)
+# ════════════════════════════════════════════════════════════════════════
+PROJECT_EXT = ".laserpy"
+
+
+def _img_to_b64(img):
+    import base64
+    import io
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _img_from_b64(txt):
+    import base64
+    import io
+    from PIL import Image
+    im = Image.open(io.BytesIO(base64.b64decode(txt)))
+    im.load()
+    return im.convert("L")
+
+
+def project_to_dict(plates, active, layer_store, machine):
+    out = []
+    for p in plates:
+        st = p["state"] or dict(items=[], layers=[])
+        items = []
+        for kind, name, data, w, extra, pos, (sx, sy), z in st["items"]:
+            base = dict(kind=kind, name=name, pos=list(pos), scale=[sx, sy], z=z)
+            if kind == "i":
+                base.update(image=_img_to_b64(data), width=w, settings=dict(extra.__dict__))
+            else:
+                base.update(shapes=[[c, [q.tolist() for q in polys]] for c, polys in data],
+                            hidden=sorted(extra))
+            items.append(base)
+        out.append(dict(name=p["name"], items=items,
+                        layers=[dict(color=l.color, enabled=l.enabled, show=l.show) for l in st["layers"]]))
+    used = {l["color"] for p in out for l in p["layers"]}
+    params = {c: dict(speed=l.speed, power=l.power, passes=l.passes, name=l.name)
+              for c, l in layer_store.items() if c in used}
+    return dict(format="laserpy-project", version=1, app_version=APP_VERSION,
+                machine=dict(id=machine["id"], name=machine["name"], bed_w=machine["bed_w"],
+                             bed_h=machine["bed_h"]),
+                layer_params=params, active_plate=active, plates=out)
+
+
+def project_from_dict(d):
+    if d.get("format") != "laserpy-project":
+        raise ValueError("El archivo no es un proyecto de LaserPy.")
+    plates = []
+    for p in d["plates"]:
+        items = []
+        for it in p["items"]:
+            pos, sc, z = tuple(it["pos"]), tuple(it["scale"]), it.get("z", 0)
+            if it["kind"] == "i":
+                s = ImageSettings()
+                for k, v in it.get("settings", {}).items():
+                    if hasattr(s, k):
+                        setattr(s, k, type(getattr(s, k))(v))
+                items.append(("i", it["name"], _img_from_b64(it["image"]), float(it["width"]), s,
+                              pos, sc, z))
+            else:
+                shapes = [(c, [np.array(q, dtype=float) for q in polys]) for c, polys in it["shapes"]]
+                items.append(("v", it["name"], shapes, None, set(it.get("hidden", [])), pos, sc, z))
+        layers = [Layer(l["color"], bool(l.get("enabled", True)), show=bool(l.get("show", True)))
+                  for l in p["layers"]]
+        plates.append(dict(name=p["name"], state=dict(items=items, layers=layers, sig=None)))
+    if not plates:
+        raise ValueError("El proyecto no tiene camas.")
+    params = {c: dict(speed=int(v["speed"]), power=float(v["power"]), passes=int(v["passes"]),
+                      name=str(v.get("name", ""))) for c, v in d.get("layer_params", {}).items()}
+    active = min(max(int(d.get("active_plate", 0)), 0), len(plates) - 1)
+    return plates, active, params, d.get("machine", {})
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -2439,6 +2515,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._updating = False
         self._est_timer = QtCore.QTimer(self, singleShot=True, interval=300)
         self._est_timer.timeout.connect(self.update_estimate)
+        self.project_path = None
+        self._dirty = False
         self._undo = []           # historial de estados
         self._undo_i = -1
         self._restoring = False
@@ -2519,6 +2597,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().addPermanentWidget(self.lbl_state)
         self.apply_theme(self.cfg.dark)
         self.push_undo()            # estado inicial (vacío)
+        self._update_title()
 
         QtWidgets.QShortcut(QtGui.QKeySequence.Delete, self, self.delete_selected)
         QtWidgets.QShortcut(QtGui.QKeySequence.SelectAll, self, self.select_all)
@@ -2555,6 +2634,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         m = mb.addMenu("&Archivo")
         act(m, "Abrir…", self.open_dialog, QtWidgets.QStyle.SP_DialogOpenButton, "Ctrl+O", True)
+        act(m, "Guardar proyecto", self.save_project, QtWidgets.QStyle.SP_DriveFDIcon, "Ctrl+S", True)
+        act(m, "Guardar proyecto como…", lambda: self.save_project(ask=True), None, "Ctrl+Shift+S")
+        m.addSeparator()
         act(m, "Exportar G-code…", self.export_gcode, QtWidgets.QStyle.SP_DialogSaveButton, "Ctrl+E", True)
         act(m, "Exportar todas las camas…", self.export_all_plates, None, "Ctrl+Shift+E")
         m.addSeparator()
@@ -3091,11 +3173,16 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
         lab = QtWidgets.QLabel("Lados")
         lab.setAlignment(Qt.AlignCenter)
-        tb.addWidget(lab)
         self.sp_sides = QtWidgets.QSpinBox(minimum=3, maximum=60, value=6)
         self.sp_sides.setToolTip("Lados del polígono")
         self.sp_sides.valueChanged.connect(lambda v: setattr(self.canvas, "sides", v))
-        tb.addWidget(self.sp_sides)
+        # solo se muestran con la herramienta Polígono, justo debajo de su botón
+        poly_act = self.tool_actions["polygon"]
+        nxt = tb.actions()[tb.actions().index(poly_act) + 1]
+        self.act_sides_lbl = tb.insertWidget(nxt, lab)
+        self.act_sides = tb.insertWidget(nxt, self.sp_sides)
+        self.act_sides_lbl.setVisible(False)
+        self.act_sides.setVisible(False)
         self.chk_snap = QtWidgets.QCheckBox("Imán\n1 mm")
         self.chk_snap.setToolTip("Ajustar los puntos a la cuadrícula de 1 mm")
         self.chk_snap.toggled.connect(lambda v: setattr(self.canvas, "snap", v))
@@ -3103,6 +3190,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.addToolBar(Qt.LeftToolBarArea, tb)
 
     def set_tool(self, key):
+        self.act_sides_lbl.setVisible(key == "polygon")
+        self.act_sides.setVisible(key == "polygon")
         self._clear_cut_marker()
         self.canvas.set_tool(key)
         self.tool_actions[key].setChecked(True)
@@ -3479,14 +3568,140 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def open_dialog(self):
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Abrir diseño", "",
-            "Diseños e imágenes (*.svg *.dxf *.pdf *.ai *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp);;"
+            self, "Abrir", "",
+            "Todo lo compatible (*.laserpy *.svg *.dxf *.pdf *.ai *.png *.jpg *.jpeg *.bmp *.gif *.tif "
+            "*.tiff *.webp);;Proyecto LaserPy (*.laserpy);;"
             "Vectores (*.svg *.dxf *.pdf *.ai);;Imágenes (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)")
         if files:
-            self.import_files(files)
+            proj = [f for f in files if f.lower().endswith(PROJECT_EXT)]
+            if proj:
+                self.open_project(proj[0])
+            rest = [f for f in files if not f.lower().endswith(PROJECT_EXT)]
+            if rest:
+                self.import_files(rest)
+
+    # ───────────────────────── proyecto (.laserpy) ─────────────────────────
+    def _update_title(self):
+        name = os.path.basename(self.project_path) if self.project_path else "Sin título"
+        self.setWindowTitle(f"{'• ' if self._dirty else ''}{name} — {APP_NAME} {APP_VERSION}")
+
+    def _mark_dirty(self):
+        self._dirty = True
+        self._update_title()
+
+    def _has_content(self):
+        if self.all_items():
+            return True
+        return any(p["state"] and p["state"]["items"] for i, p in enumerate(self.plates)
+                   if i != self.plate_i)
+
+    def save_project(self, ask=False):
+        path = self.project_path
+        if ask or not path:
+            sug = path or os.path.join(os.path.expanduser("~"),
+                                       self._safe(self.plates[0]["name"]) + PROJECT_EXT)
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Guardar proyecto", sug,
+                                                            f"Proyecto LaserPy (*{PROJECT_EXT})")
+            if not path:
+                return False
+            if not path.lower().endswith(PROJECT_EXT):
+                path += PROJECT_EXT
+        self._save_current_plate()
+        try:
+            data = project_to_dict(self.plates, self.plate_i, self.layer_store, self.cfg.machine())
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo guardar el proyecto:\n{e}")
+            return False
+        self.project_path = path
+        self._dirty = False
+        self._update_title()
+        self.log(f"Proyecto guardado: {path}")
+        self.statusBar().showMessage("Proyecto guardado", 2500)
+        return True
+
+    def maybe_save(self):
+        """True si se puede continuar (guardado, descartado o sin cambios)."""
+        if not self._dirty or not self._has_content():
+            return True
+        r = QtWidgets.QMessageBox.question(
+            self, APP_NAME, "El proyecto tiene cambios sin guardar. ¿Guardarlos?",
+            QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Discard | QtWidgets.QMessageBox.Cancel)
+        if r == QtWidgets.QMessageBox.Save:
+            return self.save_project()
+        return r == QtWidgets.QMessageBox.Discard
+
+    def open_project(self, path):
+        if not self.maybe_save():
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            plates, active, params, machine = project_from_dict(data)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"No se pudo abrir el proyecto:\n{e}")
+            return
+        # máquina con la que se preparó
+        ids = [m["id"] for m in self.cfg.machines()]
+        if machine.get("id") in ids and machine["id"] != self.cfg.active_id:
+            self.save_layer_profiles()
+            self.cfg.set_active(machine["id"])
+            self._load_machine_profiles()
+            self.after_machine_change()
+            self.log(f"Máquina cambiada a {self.cfg.machine()['name']} (la del proyecto).")
+        elif machine.get("id") not in ids:
+            self.log(f"⚠ El proyecto se preparó para «{machine.get('name', '?')}», que no existe aquí. "
+                     f"Se abre con {self.cfg.machine()['name']}.")
+        # parámetros de capa: los del proyecto o los actuales de la máquina
+        diff = [c for c, p in params.items() if c in self.layer_store and
+                (self.layer_store[c].speed, self.layer_store[c].power, self.layer_store[c].passes) !=
+                (p["speed"], p["power"], p["passes"])]
+        use_project = True
+        if diff:
+            nums = ", ".join(self.layer_label(c) for c in diff)
+            r = QtWidgets.QMessageBox.question(
+                self, "Parámetros de capas",
+                f"Algunas capas tienen parámetros distintos a los actuales de la máquina ({nums}).\n\n"
+                "Sí: usar los guardados en el proyecto (repetir el corte tal cual).\n"
+                "No: usar los parámetros actuales de la máquina.")
+            use_project = r == QtWidgets.QMessageBox.Yes
+        for c, p in params.items():
+            if use_project or c not in self.layer_store:
+                lay = self.layer_store.setdefault(c, Layer(c))
+                lay.speed, lay.power, lay.passes = p["speed"], p["power"], p["passes"]
+                if p.get("name"):
+                    lay.name = p["name"]
+        self.save_layer_profiles()
+        # camas
+        self.plates = [dict(name=p["name"], state=p["state"], undo=None, undo_i=-1) for p in plates]
+        self.plate_tabs.blockSignals(True)
+        while self.plate_tabs.count():
+            self.plate_tabs.removeTab(0)
+        for p in self.plates:
+            self.plate_tabs.addTab(p["name"])
+        self.plate_i = active
+        self.plate_tabs.setCurrentIndex(active)
+        self.plate_tabs.blockSignals(False)
+        self._restore(self.plates[active]["state"], shared_params=True)
+        self.sync_layers()
+        self._undo, self._undo_i = [], -1
+        self.push_undo()
+        self._refresh_plate_labels()
+        self.project_path = path
+        self._dirty = False
+        self._update_title()
+        self.fit_view()
+        n = sum(len(p["state"]["items"]) for p in self.plates)
+        self.log(f"Proyecto abierto: {path} ({len(self.plates)} cama(s), {n} objeto(s)).")
 
     def import_files(self, files):
         for path in files:
+            if path.lower().endswith(PROJECT_EXT):
+                self.open_project(path)
+                continue
             if path.lower().endswith(IMAGE_EXTS):
                 self.import_image(path)
                 continue
@@ -4028,6 +4243,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         del self._undo[self._undo_i + 1:]
         self._undo.append(self._capture())
+        if len(self._undo) > 1 and not self._dirty:
+            self._dirty = True
+            self._update_title()
         if len(self._undo) > self.UNDO_MAX:
             self._undo.pop(0)
         self._undo_i = len(self._undo) - 1
@@ -4083,6 +4301,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._undo_i > 0:
             self._undo_i -= 1
             self._restore(self._undo[self._undo_i])
+            self._mark_dirty()
             self.statusBar().showMessage("Deshecho", 1500)
 
     def redo(self):
@@ -4090,6 +4309,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._undo_i < len(self._undo) - 1:
             self._undo_i += 1
             self._restore(self._undo[self._undo_i])
+            self._mark_dirty()
             self.statusBar().showMessage("Rehecho", 1500)
 
     def _update_undo_actions(self):
@@ -4145,6 +4365,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plates.append(dict(name=name or f"Cama {n}", state=None, undo=None, undo_i=-1))
         self.plate_tabs.addTab(self.plates[-1]["name"])
         self.plate_tabs.setCurrentIndex(len(self.plates) - 1)
+        self._mark_dirty()
 
     def close_plate(self, i):
         if len(self.plates) < 2:
@@ -4173,6 +4394,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plate_tabs.setCurrentIndex(self.plate_i)
         self.plate_tabs.blockSignals(False)
         self._refresh_plate_labels()
+        self._mark_dirty()
 
     def _plate_moved(self, a, b):
         self.plates.insert(b, self.plates.pop(a))
@@ -4186,6 +4408,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if ok and name.strip():
             self.plates[i]["name"] = name.strip()
             self._refresh_plate_labels()
+            self._mark_dirty()
 
     def _plate_job(self, i):
         """Trabajo de una cama sin cambiar de pestaña (los objetos se recrean fuera de la escena)."""
@@ -4541,6 +4764,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_start.setEnabled(True)
 
     def closeEvent(self, e):
+        if not self.maybe_save():
+            e.ignore()
+            return
         if self.link is not None:
             if self.link.in_job:
                 r = QtWidgets.QMessageBox.question(

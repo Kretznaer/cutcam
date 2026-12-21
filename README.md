@@ -48,6 +48,16 @@ Los archivos de prueba están en `ejemplos/`.
    - **Iniciar** arranca el trabajo.
 5. **DETENER** frena el movimiento y apaga el láser al instante.
 
+## Guardar el trabajo (proyecto .laserpy)
+
+Para repetir un corte más adelante:
+- **Archivo → Guardar proyecto (Ctrl+S)** guarda todo en un solo archivo `.laserpy`: todas las camas con sus nombres, los diseños e imágenes (con su posición, escala y ajustes de grabado), el orden de las capas con *Mostrar* y *Salida*, y los parámetros y nombres de las capas usadas.
+- **Guardar como… (Ctrl+Shift+S)** guarda una copia con otro nombre.
+- Se abre con **Abrir… (Ctrl+O)** o arrastrándolo a la ventana.
+  - Si la máquina del proyecto existe, se activa sola.
+  - Si desde entonces recalibraste alguna capa, te pregunta si usar los parámetros guardados en el proyecto (repetir el corte tal cual) o los actuales de la máquina.
+- El título de la ventana muestra un **•** cuando hay cambios sin guardar. Al cerrar o abrir otro proyecto, LaserPy te ofrece guardarlos.
+
 ## Deshacer y rehacer
 
 **Ctrl+Z** deshace y **Ctrl+Y** (o Ctrl+Shift+Z) rehace. También están en la barra superior y en el menú Editar.
@@ -91,7 +101,7 @@ Como el selector de impresoras de un slicer, arriba del panel derecho está **M�
 | `P` | Polilínea | — |
 | `R` | Rectángulo | cuadrado |
 | `E` | Elipse | círculo |
-| `G` | Polígono (eliges el número de lados) | — |
+| `G` | Polígono (al elegirlo aparece **Lados** justo debajo) | — |
 | `T` | Texto (cualquier fuente instalada, altura en mm) | — |
 
 **Polilínea:** clic en cada punto. Termina con doble clic, Enter o clic derecho. Haz clic en el primer punto para cerrarla.
