@@ -43,7 +43,8 @@ CutCAM funciona en **Linux** y **Windows**. Necesita Python 3.8 o superior y Git
    - instala los paquetes del sistema que hacen falta;
    - crea un entorno de Python propio en la carpeta `.venv`;
    - agrega **CutCAM** al menú de aplicaciones;
-   - da permiso a tu usuario para usar el puerto USB (grupo `dialout`).
+   - da permiso a tu usuario para usar el puerto USB (grupo `dialout`);
+   - quita de las librerías las partes que CutCAM no usa, para que ocupe menos.
 3. **Cierra sesión y vuelve a entrar** (o reinicia) para que el permiso del puerto USB tenga efecto.
 4. Abre CutCAM desde el menú de aplicaciones. El láser aparecerá como `/dev/ttyUSB0` o `/dev/ttyACM0`.
 
@@ -69,7 +70,7 @@ bash actualizar.sh
 
    También puedes abrir la carpeta `cutcam` en el Explorador y hacer **doble clic en `instalar.bat`**.
 
-   El instalador crea un entorno de Python propio en la carpeta `.venv` y pone un acceso directo de **CutCAM** en el escritorio y en el menú Inicio.
+   El instalador crea un entorno de Python propio en la carpeta `.venv`, quita de las librerías las partes que CutCAM no usa y pone un acceso directo de **CutCAM** en el escritorio y en el menú Inicio.
 4. Abre CutCAM desde el acceso directo. El láser aparecerá como un puerto **COM** (COM3, COM4…). Si no aparece ninguno, instala el driver **CH340**.
 
 **Actualizar en Windows:** en el programa, **Herramientas → Buscar actualizaciones**, o doble clic en **`actualizar.bat`** (desde la terminal: `.\actualizar.bat`).
@@ -206,8 +207,9 @@ Debajo de la barra principal está la paleta **Alinear y transformar**:
   - Con *Cama*, se alinean a la cama. Con un solo objeto siempre se alinea a la cama, por ejemplo para centrarlo.
 - **Distribuir:** reparte 3 o más objetos con la misma separación, en horizontal o en vertical.
 - **Rotar:**
-  - A cualquier ángulo: escribe los grados y pulsa Enter. Positivo es antihorario.
-  - Botones de 90° antihorario (**Ctrl+R**), 90° horario (**Ctrl+Shift+R**) y 180°.
+  - Escribe el ángulo en el recuadro **Rotar** (por defecto 90°). Enter gira la selección ese ángulo en sentido antihorario.
+  - Los botones giran el ángulo del recuadro: antihorario (**Ctrl+R**) y horario (**Ctrl+Shift+R**). También hay un botón de 180°. El botón **Rotar** del panel usa el mismo ángulo y lo muestra en su nombre.
+  - **Con el ratón:** al seleccionar algo aparece un círculo sobre el centro de la parte de arriba. Arrástralo para girar: se ve el contorno girado y el ángulo junto al cursor. Con **Shift** gira de 15 en 15°.
   - La selección gira alrededor de su centro.
 - **Simetría (espejo):** horizontal, de izquierda a derecha (**Ctrl+H**), y vertical, de arriba a abajo (**Ctrl+J**).
 

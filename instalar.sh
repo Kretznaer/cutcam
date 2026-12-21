@@ -18,6 +18,7 @@ fi
 python3 -m venv "$DIR/.venv"
 "$DIR/.venv/bin/pip" install --upgrade pip
 "$DIR/.venv/bin/pip" install -r "$DIR/requirements.txt"
+"$DIR/.venv/bin/python" "$DIR/aligerar.py" || true
 
 # 3. Lanzador
 cat > "$DIR/cutcam.sh" <<EOF

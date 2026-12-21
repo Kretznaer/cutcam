@@ -11,6 +11,7 @@ where git >nul 2>nul || (
 git pull --ff-only || goto :error
 if exist ".venv\Scripts\python.exe" (
     ".venv\Scripts\python.exe" -m pip install -q -r requirements.txt || goto :error
+    ".venv\Scripts\python.exe" aligerar.py
 ) else (
     call instalar.bat
 )

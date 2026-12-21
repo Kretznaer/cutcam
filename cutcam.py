@@ -38,7 +38,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -1464,6 +1464,8 @@ class Canvas(QtWidgets.QGraphicsView):
     sig_bed_context = pyqtSignal(float, float, QtCore.QPoint)  # clic derecho en un área vacía
     sig_click = pyqtSignal(float, float)                     # clic izquierdo (para activar la cama)
     sig_zoom = pyqtSignal()                                  # cambió el zoom
+    sig_rotate = pyqtSignal(float)                           # rotación con el ratón (grados, + antihorario)
+    sig_rotate_info = pyqtSignal(float)                      # ángulo mientras se gira
 
     DRAG_TOOLS = ("line", "rect", "ellipse", "polygon")
 
@@ -1490,6 +1492,7 @@ class Canvas(QtWidgets.QGraphicsView):
         self.get_rect = None       # (items) -> QRectF de la selección
         self.keep_ratio = None     # () -> bool (casilla "Mantener proporción")
         self._resize = None
+        self._rotate = None
         self.ruler_origin = (0.0, 0.0)   # origen de las reglas = esquina de la cama activa
         self.setViewportUpdateMode(QtWidgets.QGraphicsView.FullViewportUpdate)
         # reglas
@@ -1628,6 +1631,61 @@ class Canvas(QtWidgets.QGraphicsView):
                 return name, items, r
         return None, items, r
 
+    # ── tirador de rotación (círculo sobre el centro superior de la selección) ──
+    ROT_PX = 26
+
+    def _rot_handle_px(self, items, r):
+        if r is None or not items or all(getattr(i, "locked", False) for i in items):
+            return None
+        q = self.mapFromScene(QtCore.QPointF(r.center().x(), r.bottom()))   # bottom() = Y máx. = arriba
+        return QtCore.QPointF(q.x(), q.y() - self.ROT_PX), QtCore.QPointF(q)
+
+    def _on_rot_handle(self, pos):
+        items, r = self._sel_and_rect()
+        h = self._rot_handle_px(items, r)
+        if h is None:
+            return None
+        if math.hypot(h[0].x() - pos.x(), h[0].y() - pos.y()) <= 9:
+            return items, r
+        return None
+
+    def _rot_cursor(self):
+        if getattr(self, "_rot_cur", None) is None:
+            self._rot_cur = QtGui.QCursor(make_tool_icon("rot_ccw", 24).pixmap(24, 24), 12, 12)
+        return self._rot_cur
+
+    def _rot_angle_at(self, e):
+        R = self._rotate
+        p = self.mapToScene(e.pos())
+        c = R["center"]
+        a = math.degrees(math.atan2(p.y() - c.y(), p.x() - c.x())) - R["a0"]
+        a = (a + 180.0) % 360.0 - 180.0
+        if e.modifiers() & Qt.ShiftModifier:
+            a = round(a / 15.0) * 15.0          # Shift: de 15 en 15 grados
+        return a
+
+    def _ghost_polys(self, items):
+        """Contornos de los objetos en coordenadas del lienzo (para la vista previa al girar)."""
+        out, budget = [], 40000
+        for it in items:
+            if getattr(it, "locked", False):
+                continue
+            T = it.sceneTransform()
+            M = np.array([[T.m11(), T.m12()], [T.m21(), T.m22()]])
+            d = np.array([T.dx(), T.dy()])
+            if isinstance(it, DesignItem):
+                polys = [p for _, ps in it.shapes for p in ps]
+            else:
+                r = it.boundingRect()
+                polys = [np.array([[r.left(), r.top()], [r.right(), r.top()], [r.right(), r.bottom()],
+                                   [r.left(), r.bottom()], [r.left(), r.top()]])]
+            n = sum(len(p) for p in polys) or 1
+            step = max(1, int(n / budget))
+            for p in polys:
+                q = p[::step] if step > 1 and len(p) > 2 * step else p
+                out.append(np.asarray(q, float) @ M + d)
+        return out
+
     def contextMenuEvent(self, e):
         if self.tool != "select":
             return
@@ -1688,8 +1746,52 @@ class Canvas(QtWidgets.QGraphicsView):
         painter.setPen(pen)
         painter.setBrush(QtGui.QColor("#ffffff"))
         h = self.HANDLE_PX * k
-        for p in self._handle_points(r).values():
-            painter.drawRect(QtCore.QRectF(p.x() - h / 2, p.y() - h / 2, h, h))
+        if self._rotate is None:
+            for p in self._handle_points(r).values():
+                painter.drawRect(QtCore.QRectF(p.x() - h / 2, p.y() - h / 2, h, h))
+        hp = self._rot_handle_px(items, r)
+        if hp is not None and self._rotate is None:
+            painter.save()
+            painter.resetTransform()
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.setPen(QtGui.QPen(QtGui.QColor("#1e88e5"), 1))
+            painter.drawLine(hp[1], QtCore.QPointF(hp[0].x(), hp[0].y() + 6))
+            painter.setBrush(QtGui.QColor("#ffffff"))
+            painter.drawEllipse(hp[0], 6, 6)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawArc(QtCore.QRectF(hp[0].x() - 3, hp[0].y() - 3, 6, 6), 30 * 16, 270 * 16)
+            painter.restore()
+        if self._rotate is not None:
+            R = self._rotate
+            a = math.radians(R["angle"])
+            c = np.array([R["center"].x(), R["center"].y()])
+            Rm = np.array([[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]])   # fila · Rm
+            gp = QtGui.QPen(QtGui.QColor("#1e88e5"))
+            gp.setCosmetic(True)
+            gp.setStyle(Qt.DashLine)
+            painter.setPen(gp)
+            painter.setBrush(Qt.NoBrush)
+            for p in R["ghost"]:
+                q = (p - c) @ Rm + c
+                painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in q]))
+            painter.save()
+            painter.resetTransform()
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            cp = QtCore.QPointF(self.mapFromScene(R["center"]))
+            painter.setPen(QtGui.QPen(QtGui.QColor("#1e88e5"), 1.5))
+            painter.drawLine(QtCore.QPointF(cp.x() - 6, cp.y()), QtCore.QPointF(cp.x() + 6, cp.y()))
+            painter.drawLine(QtCore.QPointF(cp.x(), cp.y() - 6), QtCore.QPointF(cp.x(), cp.y() + 6))
+            mp = QtCore.QPointF(R.get("mouse", cp))
+            painter.drawLine(cp, mp)
+            txt = f"{R['angle']:+.1f}°"
+            fm = painter.fontMetrics()
+            box = QtCore.QRectF(mp.x() + 14, mp.y() + 10, fm.horizontalAdvance(txt) + 10, fm.height() + 4)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QtGui.QColor(30, 136, 229, 220))
+            painter.drawRoundedRect(box, 3, 3)
+            painter.setPen(QtGui.QColor("#ffffff"))
+            painter.drawText(box, Qt.AlignCenter, txt)
+            painter.restore()
 
     def _do_resize(self, e):
         R = self._resize
@@ -1736,6 +1838,17 @@ class Canvas(QtWidgets.QGraphicsView):
             p = self.mapToScene(e.pos())
             self.sig_click.emit(p.x(), p.y())
         if self.tool == "select" and e.button() == Qt.LeftButton:
+            hit = self._on_rot_handle(e.pos())
+            if hit is not None:
+                items, r = hit
+                c = r.center()
+                p = self.mapToScene(e.pos())
+                self._rotate = dict(center=QtCore.QPointF(c), angle=0.0, mouse=e.pos(),
+                                    a0=math.degrees(math.atan2(p.y() - c.y(), p.x() - c.x())),
+                                    ghost=self._ghost_polys(items))
+                self.viewport().setCursor(self._rot_cursor())
+                self.viewport().update()
+                return
             name, items, r = self._handle_at(e.pos())
             if name:
                 self._resize = dict(handle=name, rect=QtCore.QRectF(r),
@@ -1773,9 +1886,18 @@ class Canvas(QtWidgets.QGraphicsView):
         if self._resize is not None:
             self._do_resize(e)
             return
+        if self._rotate is not None:
+            self._rotate["angle"] = self._rot_angle_at(e)
+            self._rotate["mouse"] = e.pos()
+            self.sig_rotate_info.emit(self._rotate["angle"])
+            self.viewport().update()
+            return
         if self.tool == "select" and not e.buttons():
-            name, _, _ = self._handle_at(e.pos())
-            self.viewport().setCursor(self.CURSORS[name] if name else Qt.ArrowCursor)
+            if self._on_rot_handle(e.pos()) is not None:
+                self.viewport().setCursor(self._rot_cursor())
+            else:
+                name, _, _ = self._handle_at(e.pos())
+                self.viewport().setCursor(self.CURSORS[name] if name else Qt.ArrowCursor)
         if self._pan is not None:
             d = e.pos() - self._pan
             self._pan = e.pos()
@@ -1801,6 +1923,14 @@ class Canvas(QtWidgets.QGraphicsView):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if self._rotate is not None and e.button() == Qt.LeftButton:
+            a = self._rot_angle_at(e)
+            self._rotate = None
+            self.viewport().setCursor(Qt.ArrowCursor)
+            self.viewport().update()
+            if abs(a) > 0.05:
+                self.sig_rotate.emit(a)
+            return
         if self._resize is not None and e.button() == Qt.LeftButton:
             self._do_resize(e)
             self._resize = None
@@ -2928,6 +3058,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.sig_resize_info.connect(
             lambda w, h: self.statusBar().showMessage(f"Tamaño: {w:.2f} × {h:.2f} mm", 1500))
         self.canvas.sig_cut_line.connect(self.cut_along_line)
+        self.canvas.sig_rotate.connect(self.rotate_selection)
+        self.canvas.sig_rotate_info.connect(
+            lambda a: self.statusBar().showMessage(f"Girando: {a:+.1f}°   (Shift: de 15 en 15°)", 1500))
         QtCore.QTimer.singleShot(0, self.fit_view)
 
     # ───────────────────────── interfaz ─────────────────────────
@@ -3077,9 +3210,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sp_sx.valueChanged.connect(
             lambda v: self.sp_sy.setValue(v) if self.chk_lock.isChecked() else None)
         lock_changed(self.chk_lock.isChecked())
-        b_rot = QtWidgets.QPushButton("Rotar 90°")
-        b_rot.clicked.connect(lambda: self.rotate_selection(90))
+        self.b_rot = b_rot = QtWidgets.QPushButton("Rotar 90°")
+        b_rot.clicked.connect(lambda: self.rotate_selection(self.rot_angle()))
         f.addWidget(b_rot, 4, 0, 1, 2)
+        self._sync_rot_labels()
         self.lbl_obj = QtWidgets.QLabel("—")
         f.addWidget(self.lbl_obj, 4, 2, 1, 2)
         for sp in (self.sp_x, self.sp_y, self.sp_w, self.sp_h):
@@ -3723,8 +3857,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 "actualizar automáticamente.\nInstálala con 'git clone' (ver README.md).")
             return
 
+        nowin = {"creationflags": 0x08000000} if os.name == "nt" else {}   # sin ventanas de consola en Windows
+
         def git(*args):
-            return subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=60)
+            return subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=60, **nowin)
         QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             r = git("fetch")
@@ -3752,7 +3888,9 @@ class MainWindow(QtWidgets.QMainWindow):
             msg = p.stdout + p.stderr
             if ok:
                 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r",
-                                os.path.join(d, "requirements.txt")], timeout=600)
+                                os.path.join(d, "requirements.txt")], timeout=600, **nowin)
+                # quita de las librerías lo que CutCAM no usa (si una actualización lo reinstaló)
+                subprocess.run([sys.executable, os.path.join(d, "aligerar.py")], timeout=600, **nowin)
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
         if ok:
@@ -4746,19 +4884,47 @@ class MainWindow(QtWidgets.QMainWindow):
         btn("dist_v", "Distribuir verticalmente (misma separación)", lambda: self.distribute_selection(False))
         tb.addSeparator()
         tb.addWidget(QtWidgets.QLabel(" Rotar: "))
-        self.sp_angle = QtWidgets.QDoubleSpinBox(minimum=-360, maximum=360, decimals=1, value=45, suffix=" °")
-        self.sp_angle.setToolTip("Ángulo (positivo = antihorario). Escribe y pulsa Enter para rotar.")
-        self.sp_angle.setKeyboardTracking(False)
-        self.sp_angle.lineEdit().returnPressed.connect(lambda: self.rotate_selection(self.sp_angle.value()))
+        self.sp_angle = QtWidgets.QDoubleSpinBox(minimum=0, maximum=360, decimals=1, suffix=" °")
+        self.sp_angle.setValue(self.cfg.get("rot_angle", 90.0, float))
+        self.sp_angle.setToolTip("Ángulo que giran los botones de rotar.\n"
+                                 "Escribe un ángulo y pulsa Enter para girar la selección (antihorario).")
+        self.sp_angle.lineEdit().returnPressed.connect(self._rotate_from_spin)
+        self.sp_angle.valueChanged.connect(lambda v: (self.cfg.set("rot_angle", v), self._sync_rot_labels()))
         tb.addWidget(self.sp_angle)
-        btn("rot_ccw", "Rotar 90° antihorario", lambda: self.rotate_selection(90), "Ctrl+R")
-        btn("rot_cw", "Rotar 90° horario", lambda: self.rotate_selection(-90), "Ctrl+Shift+R")
+        self.act_rot_ccw = btn("rot_ccw", "Rotar antihorario", lambda: self.rotate_selection(self.rot_angle()), "Ctrl+R")
+        self.act_rot_cw = btn("rot_cw", "Rotar horario", lambda: self.rotate_selection(-self.rot_angle()), "Ctrl+Shift+R")
         btn("rot_180", "Rotar 180°", lambda: self.rotate_selection(180))
+        self._sync_rot_labels()
         tb.addSeparator()
         btn("flip_h", "Simetría horizontal (espejo izquierda ↔ derecha)", lambda: self.mirror_selection(True), "Ctrl+H")
         btn("flip_v", "Simetría vertical (espejo arriba ↕ abajo)", lambda: self.mirror_selection(False), "Ctrl+J")
         self.addToolBarBreak(Qt.TopToolBarArea)
         self.addToolBar(Qt.TopToolBarArea, tb)
+
+    def _rotate_from_spin(self):
+        # el QDoubleSpinBox emite returnPressed dos veces por cada Enter: se gira una sola vez
+        now = time.monotonic()
+        if now - getattr(self, "_last_spin_rot", 0) < 0.25:
+            return
+        self._last_spin_rot = now
+        self.sp_angle.interpretText()
+        self.rotate_selection(self.rot_angle())
+
+    def rot_angle(self):
+        sp = getattr(self, "sp_angle", None)
+        return sp.value() if sp is not None else 90.0
+
+    def _sync_rot_labels(self):
+        """Los botones de rotar muestran el ángulo que van a girar."""
+        a = self.rot_angle()
+        if getattr(self, "b_rot", None) is not None:
+            self.b_rot.setText(f"Rotar {a:g}°")
+            self.b_rot.setToolTip(f"Gira la selección {a:g}° en sentido antihorario "
+                                  "(el ángulo se cambia en la barra «Rotar»)")
+        for name, txt in (("act_rot_ccw", "antihorario"), ("act_rot_cw", "horario")):
+            act = getattr(self, name, None)
+            if act is not None:
+                act.setToolTip(f"Rotar {a:g}° {txt}" + ("   [Ctrl+R]" if txt == "antihorario" else "   [Ctrl+Shift+R]"))
 
     def rotate_selected(self):
         """Gira 90° antihorario la selección completa alrededor de su centro."""

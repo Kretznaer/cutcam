@@ -26,6 +26,7 @@ REM 2. Entorno virtual propio
 %PY% -m venv "%DIR%\.venv" || goto :error
 "%DIR%\.venv\Scripts\python.exe" -m pip install --upgrade pip || goto :error
 "%DIR%\.venv\Scripts\python.exe" -m pip install -r "%DIR%\requirements.txt" || goto :error
+"%DIR%\.venv\Scripts\python.exe" "%DIR%\aligerar.py"
 
 REM 3. Lanzador
 > "%DIR%\cutcam.bat" echo @echo off

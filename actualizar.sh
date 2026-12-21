@@ -6,6 +6,7 @@ cd "$DIR"
 git pull --ff-only
 if [ -x "$DIR/.venv/bin/pip" ]; then
     "$DIR/.venv/bin/pip" install -q -r requirements.txt
+    "$DIR/.venv/bin/python" "$DIR/aligerar.py" || true
 else
     bash "$DIR/instalar.sh"
 fi
