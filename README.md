@@ -61,7 +61,18 @@ El lienzo tiene una regla horizontal (X) arriba y una vertical (Y) a la izquierd
 - Siguen el zoom y el desplazamiento.
 - Una marca roja indica la posición del cursor.
 
-## Varias máquinas (camas)
+## Varias camas para la misma máquina (como las placas de un slicer)
+
+Encima del lienzo hay **pestañas de camas**: Cama 1, Cama 2… Pulsa **＋ Nueva cama** o **Ctrl+T** para agregar una.
+- Cada cama guarda **su propio diseño** y su propio historial de deshacer.
+- Todas usan **la misma máquina y los mismos parámetros de capas**. Si cambias la velocidad del rojo en una cama, cambia en todas.
+- *Mostrar*, *Salida* y el orden de las capas sí son propios de cada cama.
+- La pestaña indica cuántos objetos tiene. Doble clic para renombrarla (por ejemplo, "Llaveros"). Arrástrala para cambiar el orden. La ✕ la cierra.
+- **Exportar G-code (Ctrl+E):** exporta la cama activa con su nombre.
+- **Archivo → Exportar todas las camas (Ctrl+Shift+E):** genera un archivo por cama en la carpeta que elijas, numerados en orden: `01_…_Cama_1.gcode`, `02_…_Llaveros.gcode`…
+- Flujo típico: preparas todas las camas, cortas la primera, y cuando termina copias o envías la siguiente, sin volver a cargar ni a configurar nada.
+
+## Varias máquinas
 
 Como el selector de impresoras de un slicer, arriba del panel derecho está **Máquina:**, con la máquina activa:
 - La máquina activa define el **tamaño de la cama**, la **potencia máxima** (S de `$30`), la velocidad de viaje y los baudios.

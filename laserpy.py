@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -2458,7 +2458,36 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.scene = QtWidgets.QGraphicsScene()
         self.canvas = Canvas(self.scene)
-        self.setCentralWidget(self.canvas)
+        central = QtWidgets.QWidget()
+        cv = QtWidgets.QVBoxLayout(central)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(0)
+        trow = QtWidgets.QHBoxLayout()
+        trow.setContentsMargins(0, 0, 0, 0)
+        self.plate_tabs = QtWidgets.QTabBar()
+        self.plate_tabs.setTabsClosable(True)
+        self.plate_tabs.setMovable(True)
+        self.plate_tabs.setExpanding(False)
+        self.plate_tabs.setDocumentMode(True)
+        self.plate_tabs.setToolTip("Camas: cada una guarda su propio diseño con la misma máquina y los "
+                                   "mismos parámetros de capas.\nDoble clic para renombrar.")
+        b_new = QtWidgets.QToolButton()
+        b_new.setText("＋ Nueva cama")
+        b_new.setAutoRaise(True)
+        b_new.clicked.connect(lambda: self.new_plate())
+        trow.addWidget(self.plate_tabs)
+        trow.addWidget(b_new)
+        trow.addStretch(1)
+        cv.addLayout(trow)
+        cv.addWidget(self.canvas, 1)
+        self.setCentralWidget(central)
+        self.plates = [dict(name="Cama 1", state=None, undo=None, undo_i=-1)]
+        self.plate_i = 0
+        self.plate_tabs.addTab("Cama 1")
+        self.plate_tabs.currentChanged.connect(self.switch_plate)
+        self.plate_tabs.tabCloseRequested.connect(self.close_plate)
+        self.plate_tabs.tabMoved.connect(self._plate_moved)
+        self.plate_tabs.tabBarDoubleClicked.connect(self.rename_plate)
         self.canvas.sig_mouse.connect(
             lambda x, y: self.lbl_mouse.setText(f"X {x:7.1f}   Y {y:7.1f} mm"))
         self.canvas.sig_files.connect(self.import_files)
@@ -2526,6 +2555,9 @@ class MainWindow(QtWidgets.QMainWindow):
         m = mb.addMenu("&Archivo")
         act(m, "Abrir…", self.open_dialog, QtWidgets.QStyle.SP_DialogOpenButton, "Ctrl+O", True)
         act(m, "Exportar G-code…", self.export_gcode, QtWidgets.QStyle.SP_DialogSaveButton, "Ctrl+E", True)
+        act(m, "Exportar todas las camas…", self.export_all_plates, None, "Ctrl+Shift+E")
+        m.addSeparator()
+        act(m, "Nueva cama", lambda: self.new_plate(), None, "Ctrl+T")
         m.addSeparator()
         act(m, "Salir", self.close, None, "Ctrl+Q")
         tb.addSeparator()
@@ -3885,6 +3917,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_transform_panel()
 
     def on_items_changed(self):
+        if hasattr(self, "plate_tabs") and not self._restoring:
+            self.plate_tabs.setTabText(self.plate_i, self._plate_label(self.plate_i))
         if not self._restoring:
             self._undo_timer.start()
             if hasattr(self, "act_undo"):
@@ -3950,7 +3984,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._undo_i = len(self._undo) - 1
         self._update_undo_actions()
 
-    def _restore(self, st):
+    def _restore(self, st, shared_params=False):
+        """shared_params=True (cambio de cama): velocidad/potencia/pasadas se toman del perfil
+        compartido de la máquina; de la cama solo se recuperan orden, Mostrar y Salida."""
         import copy
         import dataclasses
         self._restoring = True
@@ -3969,9 +4005,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 it.setPos(*pos)
                 it.setZValue(z)
                 it.on_change = self.on_items_changed
-            self.layers = [dataclasses.replace(l) for l in st["layers"]]
-            for l in self.layers:
-                self.layer_store[l.color] = l
+            if shared_params:
+                new = []
+                for l in st["layers"]:
+                    nl = self.layer_store.setdefault(l.color, Layer(l.color))
+                    nl.enabled, nl.show = l.enabled, l.show
+                    new.append(nl)
+                self.layers = new
+            else:
+                self.layers = [dataclasses.replace(l) for l in st["layers"]]
+                for l in self.layers:
+                    self.layer_store[l.color] = l
             self.rebuild_layer_table()
             self.apply_layer_visibility()
             self._update_color_buttons()
@@ -4003,6 +4047,147 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "act_undo"):
             self.act_undo.setEnabled(self._undo_i > 0)
             self.act_redo.setEnabled(self._undo_i < len(self._undo) - 1)
+
+    # ───────────────────────── camas (placas) ─────────────────────────
+    def _save_current_plate(self):
+        self._undo_timer.stop()
+        self.push_undo()
+        p = self.plates[self.plate_i]
+        p["state"] = self._capture()
+        p["undo"], p["undo_i"] = self._undo, self._undo_i
+
+    def _plate_label(self, i):
+        p = self.plates[i]
+        if i == self.plate_i:
+            n = len(self.all_items())
+        else:
+            n = len(p["state"]["items"]) if p["state"] else 0
+        return f"{p['name']}  ({n})" if n else p["name"]
+
+    def _refresh_plate_labels(self):
+        for i in range(len(self.plates)):
+            self.plate_tabs.setTabText(i, self._plate_label(i))
+
+    def switch_plate(self, i):
+        if i < 0 or i == self.plate_i or i >= len(self.plates):
+            return
+        self._save_current_plate()
+        self.plate_i = i
+        p = self.plates[i]
+        st = p["state"] or dict(items=[], layers=[], sig=None)
+        self._restore(st, shared_params=True)
+        self.sync_layers()
+        if p["undo"]:
+            self._undo, self._undo_i = p["undo"], p["undo_i"]
+            self._undo[self._undo_i]["sig"] = self._signature()   # objetos recreados
+        else:
+            self._undo, self._undo_i = [], -1
+            self.push_undo()
+        self._update_undo_actions()
+        self._refresh_plate_labels()
+        self.statusBar().showMessage(f"{p['name']} activa", 2000)
+
+    def new_plate(self, name=None):
+        self._save_current_plate()
+        n = len(self.plates) + 1
+        names = {p["name"] for p in self.plates}
+        while f"Cama {n}" in names:
+            n += 1
+        self.plates.append(dict(name=name or f"Cama {n}", state=None, undo=None, undo_i=-1))
+        self.plate_tabs.addTab(self.plates[-1]["name"])
+        self.plate_tabs.setCurrentIndex(len(self.plates) - 1)
+
+    def close_plate(self, i):
+        if len(self.plates) < 2:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Siempre debe quedar al menos una cama.")
+            return
+        if i == self.plate_i:
+            empty = not self.all_items()
+        else:
+            empty = not (self.plates[i]["state"] and self.plates[i]["state"]["items"])
+        if not empty:
+            r = QtWidgets.QMessageBox.question(
+                self, APP_NAME, f"¿Cerrar «{self.plates[i]['name']}»? Su diseño se perderá.")
+            if r != QtWidgets.QMessageBox.Yes:
+                return
+        if i == self.plate_i:
+            j = i - 1 if i > 0 else 1
+            self.plate_tabs.blockSignals(True)
+            self.plate_tabs.setCurrentIndex(j)
+            self.plate_tabs.blockSignals(False)
+            self.switch_plate(j)
+        self.plate_tabs.blockSignals(True)
+        self.plates.pop(i)
+        self.plate_tabs.removeTab(i)
+        if self.plate_i > i:
+            self.plate_i -= 1
+        self.plate_tabs.setCurrentIndex(self.plate_i)
+        self.plate_tabs.blockSignals(False)
+        self._refresh_plate_labels()
+
+    def _plate_moved(self, a, b):
+        self.plates.insert(b, self.plates.pop(a))
+        self.plate_i = self.plate_tabs.currentIndex()
+
+    def rename_plate(self, i):
+        if i < 0:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, "Renombrar cama", "Nombre:",
+                                                  text=self.plates[i]["name"])
+        if ok and name.strip():
+            self.plates[i]["name"] = name.strip()
+            self._refresh_plate_labels()
+
+    def _plate_job(self, i):
+        """Trabajo de una cama sin cambiar de pestaña (los objetos se recrean fuera de la escena)."""
+        import copy
+        if i == self.plate_i:
+            return build_job(self.all_items(), self.layers)
+        st = self.plates[i]["state"]
+        if not st or not st["items"]:
+            return []
+        items = []
+        for kind, name, data, w, extra, pos, (sx, sy), z in st["items"]:
+            it = ImageItem(name, data, w, copy.copy(extra)) if kind == "i" else DesignItem(name, data)
+            it.setTransform(QtGui.QTransform.fromScale(sx, sy))
+            it.setPos(*pos)
+            items.append(it)
+        layers = []
+        for l in st["layers"]:
+            base = self.layer_store.get(l.color, l)
+            layers.append(Layer(l.color, l.enabled, base.speed, base.power, base.passes, l.show))
+        return build_job(items, layers)
+
+    def _write_gcode(self, job, path, plate_name):
+        lines = generate_gcode(job, self.cfg.smax, (0.0, 0.0), (0.0, 0.0))
+        lines.insert(6, f"; Machine: {self.cfg.machine()['name']} "
+                        f"({self.cfg.bed_w:g} x {self.cfg.bed_h:g} mm), bed: {plate_name}")
+        with open(path, "w", encoding="ascii", errors="ignore") as f:
+            f.write("\n".join(lines) + "\n")
+        return len(lines)
+
+    def _safe(self, txt):
+        return re.sub(r"[^\w\-]+", "_", txt).strip("_") or "x"
+
+    def export_all_plates(self):
+        self._save_current_plate()
+        jobs = [(i, self._plate_job(i)) for i in range(len(self.plates))]
+        jobs = [(i, j) for i, j in jobs if j]
+        if not jobs:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Ninguna cama tiene algo que exportar.")
+            return
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Carpeta donde guardar los G-code")
+        if not folder:
+            return
+        m = self._safe(self.cfg.machine()["name"])
+        for k, (i, job) in enumerate(jobs, 1):
+            name = self.plates[i]["name"]
+            path = os.path.join(folder, f"{k:02d}_{m}_{self._safe(name)}.gcode")
+            n = self._write_gcode(job, path, name)
+            self.log(f"G-code guardado: {path} ({n} líneas)")
+        QtWidgets.QMessageBox.information(
+            self, APP_NAME, f"Se exportaron {len(jobs)} archivos (uno por cama) en:\n{folder}\n\n"
+            "Recuerda: la Falcon lee el .gcode más reciente de la tarjeta; copia uno a la vez.")
 
     def open_preview(self):
         job = build_job(self.all_items(), self.layers)
@@ -4095,18 +4280,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
             if r != QtWidgets.QMessageBox.Yes:
                 return
-        mname = re.sub(r"[^\w\-]+", "_", self.cfg.machine()["name"]).strip("_") or "maquina"
+        pname = self.plates[self.plate_i]["name"]
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, f"Guardar G-code para {self.cfg.machine()['name']}", f"{mname}_trabajo.gcode",
+            self, f"Guardar G-code de «{pname}» para {self.cfg.machine()['name']}",
+            f"{self._safe(self.cfg.machine()['name'])}_{self._safe(pname)}.gcode",
             "G-code (*.gcode *.nc *.gc)")
         if not path:
             return
-        lines = generate_gcode(job, self.cfg.smax, (0.0, 0.0), (0.0, 0.0))
-        lines.insert(6, f"; Machine: {self.cfg.machine()['name']} "
-                        f"({self.cfg.bed_w:g} x {self.cfg.bed_h:g} mm)")
-        with open(path, "w", encoding="ascii", errors="ignore") as f:
-            f.write("\n".join(lines) + "\n")
-        self.log(f"G-code guardado: {path} ({len(lines)} líneas). Coordenadas absolutas: el "
+        n = self._write_gcode(job, path, pname)
+        self.log(f"G-code de {pname} guardado: {path} ({n} líneas). Coordenadas absolutas: el "
                  "trabajo queda en la cama en la misma posición que ves en pantalla.")
 
     # ───────────────────────── máquina ─────────────────────────
@@ -4279,6 +4461,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lines = generate_gcode(job, self.cfg.smax, offset, home)
         t = estimate_time(job, self.cfg.rapid, offset)
         size = mx - mn
+        title = f"{title} — {self.plates[self.plate_i]['name']}"
         r = QtWidgets.QMessageBox.question(
             self, title,
             f"Tamaño: {size[0]:.1f} × {size[1]:.1f} mm\n"
