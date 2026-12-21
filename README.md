@@ -48,6 +48,27 @@ Los archivos de prueba están en `ejemplos/`.
    - **Iniciar** arranca el trabajo.
 5. **DETENER** frena el movimiento y apaga el láser al instante.
 
+## Deshacer y rehacer
+
+**Ctrl+Z** deshace y **Ctrl+Y** (o Ctrl+Shift+Z) rehace. También están en la barra superior y en el menú Editar.
+
+Cubre todo lo que cambia el diseño: importar, dibujar, mover, escalar, rotar, cortar, agrupar, borrar, cambiar colores y cambiar los parámetros de capas e imágenes. Guarda hasta 100 pasos.
+
+## Reglas
+
+El lienzo tiene una regla horizontal (X) arriba y una vertical (Y) a la izquierda, en milímetros:
+- El **0,0 es la esquina inferior izquierda** de la cama, y la Y crece hacia arriba.
+- Siguen el zoom y el desplazamiento.
+- Una marca roja indica la posición del cursor.
+
+## Varias máquinas (camas)
+
+Como el selector de impresoras de un slicer, arriba del panel derecho está **Máquina:**, con la máquina activa:
+- La máquina activa define el **tamaño de la cama**, la **potencia máxima** (S de `$30`), la velocidad de viaje y los baudios.
+- **Cada máquina guarda sus propios parámetros de capas.** El rojo puede cortar a 400 mm/min en la Falcon y a 1200 en otra máquina.
+- **Exportar G-code** genera el archivo para la máquina activa y sugiere su nombre.
+- Con **⚙** (o Herramientas → Máquinas) puedes agregar, editar, duplicar (con sus perfiles) o eliminar máquinas.
+
 ## Dibujar en el área de trabajo
 
 **Herramientas** (barra de la izquierda):

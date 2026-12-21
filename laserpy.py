@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "LaserPy"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -317,16 +317,57 @@ class Config:
         except (TypeError, ValueError):
             return default
 
+    # ── máquinas (camas): varias guardadas, una activa ──
+    MACHINE_KEYS = ("bed_w", "bed_h", "smax", "rapid", "baud")
+
+    def machines(self):
+        ms = self.get_json("machines", None)
+        if not ms:      # primera vez: se crea la Falcon con los valores que hubiera
+            ms = [dict(id="falcon5w", name="Creality Falcon 5W",
+                       bed_w=self.get("bed_w", 400.0, float), bed_h=self.get("bed_h", 415.0, float),
+                       smax=self.get("smax", 1000, int), rapid=self.get("rapid", 6000, int),
+                       baud=self.get("baud", 115200, int))]
+            self.set_json("machines", ms)
+            self.set("active_machine", "falcon5w")
+            old = self.get_json("layer_profiles", None)
+            if old:
+                self.set_json("layer_profiles_falcon5w", old)
+        return ms
+
+    def set_machines(self, ms):
+        self.set_json("machines", ms)
+
     @property
-    def bed_w(self): return self.get("bed_w", 400.0, float)
+    def active_id(self):
+        ms = self.machines()
+        a = str(self.s.value("active_machine", ms[0]["id"]))
+        return a if any(m["id"] == a for m in ms) else ms[0]["id"]
+
+    def set_active(self, mid):
+        self.set("active_machine", mid)
+        self.s.sync()
+
+    def machine(self):
+        a = self.active_id
+        return next(m for m in self.machines() if m["id"] == a)
+
+    def set_machine_value(self, key, value):
+        ms = self.machines()
+        for m in ms:
+            if m["id"] == self.active_id:
+                m[key] = value
+        self.set_machines(ms)
+
     @property
-    def bed_h(self): return self.get("bed_h", 415.0, float)
+    def bed_w(self): return float(self.machine().get("bed_w", 400.0))
     @property
-    def smax(self): return self.get("smax", 1000, int)
+    def bed_h(self): return float(self.machine().get("bed_h", 415.0))
     @property
-    def rapid(self): return self.get("rapid", 6000, int)
+    def smax(self): return int(self.machine().get("smax", 1000))
     @property
-    def baud(self): return self.get("baud", 115200, int)
+    def rapid(self): return int(self.machine().get("rapid", 6000))
+    @property
+    def baud(self): return int(self.machine().get("baud", 115200))
     @property
     def speed_unit(self): return str(self.s.value("speed_unit", "mm/min"))
     @property
@@ -1260,6 +1301,28 @@ class Canvas(QtWidgets.QGraphicsView):
         self.keep_ratio = None     # () -> bool (casilla "Mantener proporción")
         self._resize = None
         self.setViewportUpdateMode(QtWidgets.QGraphicsView.FullViewportUpdate)
+        # reglas
+        S = Ruler.SIZE
+        self.setViewportMargins(S, S, 0, 0)
+        self.hruler = Ruler(self, True)
+        self.vruler = Ruler(self, False)
+        self.ruler_corner = QtWidgets.QLabel("mm", self)
+        self.ruler_corner.setAlignment(Qt.AlignCenter)
+        f = self.ruler_corner.font()
+        f.setPointSizeF(max(6.5, f.pointSizeF() - 2))
+        self.ruler_corner.setFont(f)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        g = self.viewport().geometry()
+        S = Ruler.SIZE
+        self.hruler.setGeometry(g.left(), g.top() - S, g.width(), S)
+        self.vruler.setGeometry(g.left() - S, g.top(), S, g.height())
+        self.ruler_corner.setGeometry(g.left() - S, g.top() - S, S, S)
+
+    def update_rulers(self):
+        self.hruler.update()
+        self.vruler.update()
 
     # ── herramientas ──
     def set_tool(self, tool):
@@ -1374,6 +1437,7 @@ class Canvas(QtWidgets.QGraphicsView):
         return None, items, r
 
     def drawForeground(self, painter, rect):
+        self.update_rulers()
         items, r = self._sel_and_rect()
         if r is None:
             return
@@ -1482,6 +1546,8 @@ class Canvas(QtWidgets.QGraphicsView):
             return
         x, y = self._scene_pt(e)
         self.sig_mouse.emit(x, y)
+        self.hruler.cursor_val, self.vruler.cursor_val = x, y
+        self.update_rulers()
         if self.tool in self.DRAG_TOOLS and self._start is not None:
             x, y = self._constrain(x, y, e.modifiers())
             self._show_temp(shape_polys(self.tool, *self._start, x, y, self.sides))
@@ -1891,6 +1957,82 @@ class PreviewDialog(QtWidgets.QDialog):
         super().closeEvent(e)
 
 
+class Ruler(QtWidgets.QWidget):
+    """Regla en milímetros pegada al borde del lienzo (origen abajo a la izquierda)."""
+    SIZE = 22
+
+    def __init__(self, view, horizontal):
+        super().__init__(view)
+        self.view, self.horizontal = view, horizontal
+        self.cursor_val = None
+        f = self.font()
+        f.setPointSizeF(max(6.5, f.pointSizeF() - 2))
+        self.setFont(f)
+
+    @staticmethod
+    def _steps(px_per_mm):
+        for major in (0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000):
+            if major * px_per_mm >= 55:
+                break
+        for div in (10, 5, 2, 1):
+            if major / div * px_per_mm >= 5:
+                return major, major / div
+        return major, major
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        pal = self.palette()
+        p.fillRect(self.rect(), pal.color(QtGui.QPalette.Window).darker(105))
+        fg = pal.color(QtGui.QPalette.WindowText)
+        p.setPen(fg)
+        vp = self.view.viewport()
+        if self.horizontal:
+            n = vp.width()
+            a = self.view.mapToScene(QtCore.QPoint(0, 0)).x()
+            b = self.view.mapToScene(QtCore.QPoint(n, 0)).x()
+        else:
+            n = vp.height()
+            a = self.view.mapToScene(QtCore.QPoint(0, 0)).y()   # arriba (Y mayor)
+            b = self.view.mapToScene(QtCore.QPoint(0, n)).y()
+        if n <= 0 or abs(b - a) < 1e-9:
+            return
+        ppm = n / abs(b - a)
+        major, minor = self._steps(ppm)
+        lo, hi = min(a, b), max(a, b)
+        v = math.floor(lo / minor) * minor
+        S = self.SIZE
+        while v <= hi + minor:
+            pix = (v - a) / (b - a) * n
+            is_major = abs(v / major - round(v / major)) < 1e-6
+            is_half = abs((v * 2) / major - round((v * 2) / major)) < 1e-6
+            L = 10 if is_major else (6 if is_half else 3)
+            if self.horizontal:
+                p.drawLine(QtCore.QPointF(pix, S - L), QtCore.QPointF(pix, S))
+                if is_major:
+                    p.drawText(QtCore.QPointF(pix + 2, 9), f"{v:g}")
+            else:
+                p.drawLine(QtCore.QPointF(S - L, pix), QtCore.QPointF(S, pix))
+                if is_major:
+                    p.save()
+                    p.translate(9, pix - 2)
+                    p.rotate(-90)
+                    p.drawText(QtCore.QPointF(0, 0), f"{v:g}")
+                    p.restore()
+            v += minor
+        if self.cursor_val is not None:
+            pix = (self.cursor_val - a) / (b - a) * n
+            p.setPen(QtGui.QPen(QtGui.QColor("#e53935"), 1))
+            if self.horizontal:
+                p.drawLine(QtCore.QPointF(pix, 0), QtCore.QPointF(pix, S))
+            else:
+                p.drawLine(QtCore.QPointF(0, pix), QtCore.QPointF(S, pix))
+        p.setPen(pal.color(QtGui.QPalette.Mid))
+        if self.horizontal:
+            p.drawLine(0, S - 1, self.width(), S - 1)
+        else:
+            p.drawLine(S - 1, 0, S - 1, self.height())
+
+
 class TextDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2144,36 +2286,139 @@ class CalibrationDialog(QtWidgets.QDialog):
 # ════════════════════════════════════════════════════════════════════════
 #  DIÁLOGO DE CONFIGURACIÓN
 # ════════════════════════════════════════════════════════════════════════
-class SettingsDialog(QtWidgets.QDialog):
+class MachinesDialog(QtWidgets.QDialog):
+    """Gestor de máquinas (camas), como el gestor de impresoras de un slicer."""
+
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Configuración de la máquina")
+        self.setWindowTitle("Máquinas")
         self.cfg = cfg
-        f = QtWidgets.QFormLayout(self)
-        self.w = QtWidgets.QDoubleSpinBox(maximum=2000, value=cfg.bed_w, suffix=" mm")
-        self.h = QtWidgets.QDoubleSpinBox(maximum=2000, value=cfg.bed_h, suffix=" mm")
-        self.smax = QtWidgets.QSpinBox(maximum=100000, value=cfg.smax)
-        self.rapid = QtWidgets.QSpinBox(maximum=100000, value=cfg.rapid, suffix=" mm/min")
+        self.ms = [dict(m) for m in cfg.machines()]
+        self.active = cfg.active_id
+        self.resize(680, 420)
+        h = QtWidgets.QHBoxLayout(self)
+        left = QtWidgets.QVBoxLayout()
+        self.lst = QtWidgets.QListWidget()
+        left.addWidget(self.lst, 1)
+        row = QtWidgets.QHBoxLayout()
+        for txt, fn in (("Nueva", self.new), ("Duplicar", self.dup), ("Eliminar", self.delete)):
+            b = QtWidgets.QPushButton(txt)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        left.addLayout(row)
+        h.addLayout(left, 1)
+        right = QtWidgets.QVBoxLayout()
+        g = QtWidgets.QGroupBox("Datos de la máquina")
+        f = QtWidgets.QFormLayout(g)
+        self.name = QtWidgets.QLineEdit()
+        self.w = QtWidgets.QDoubleSpinBox(minimum=10, maximum=3000, suffix=" mm")
+        self.h = QtWidgets.QDoubleSpinBox(minimum=10, maximum=3000, suffix=" mm")
+        self.smax = QtWidgets.QSpinBox(minimum=1, maximum=100000)
+        self.smax.setToolTip("Valor S que equivale al 100 % de potencia ($30 en GRBL)")
+        self.rapid = QtWidgets.QSpinBox(minimum=100, maximum=100000, suffix=" mm/min")
         self.baud = QtWidgets.QComboBox()
         self.baud.addItems(["115200", "250000", "57600", "9600"])
-        self.baud.setCurrentText(str(cfg.baud))
+        f.addRow("Nombre:", self.name)
         f.addRow("Ancho de cama (X):", self.w)
         f.addRow("Alto de cama (Y):", self.h)
         f.addRow("Potencia máxima S ($30):", self.smax)
         f.addRow("Velocidad de viaje:", self.rapid)
         f.addRow("Baudios:", self.baud)
-        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
-                                        QtWidgets.QDialogButtonBox.Cancel)
+        nota = QtWidgets.QLabel("El origen (0,0) es la esquina inferior izquierda. Cada máquina guarda "
+                                "sus propios parámetros de capas.")
+        nota.setWordWrap(True)
+        nota.setEnabled(False)
+        f.addRow(nota)
+        right.addWidget(g)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Cancel).setText("Cancelar")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
-        f.addRow(bb)
+        right.addStretch(1)
+        right.addWidget(bb)
+        h.addLayout(right, 2)
+        self._cur = None
+        self.lst.currentRowChanged.connect(self._select)
+        for w in (self.w, self.h, self.smax, self.rapid):
+            w.valueChanged.connect(self._store)
+        self.name.textEdited.connect(self._store)
+        self.baud.currentTextChanged.connect(self._store)
+        self._fill()
+
+    def _fill(self, sel=None):
+        self.lst.blockSignals(True)
+        self.lst.clear()
+        for m in self.ms:
+            self.lst.addItem(m["name"] + ("   (activa)" if m["id"] == self.active else ""))
+        self.lst.blockSignals(False)
+        idx = sel if sel is not None else next(
+            (i for i, m in enumerate(self.ms) if m["id"] == self.active), 0)
+        self._cur = None
+        self.lst.setCurrentRow(idx)
+        self._select(idx)
+
+    def _select(self, i):
+        if not (0 <= i < len(self.ms)):
+            return
+        self._cur = None
+        m = self.ms[i]
+        self.name.setText(m["name"])
+        self.w.setValue(float(m["bed_w"]))
+        self.h.setValue(float(m["bed_h"]))
+        self.smax.setValue(int(m["smax"]))
+        self.rapid.setValue(int(m["rapid"]))
+        self.baud.setCurrentText(str(m["baud"]))
+        self._cur = i
+
+    def _store(self, *a):
+        if self._cur is None:
+            return
+        m = self.ms[self._cur]
+        m.update(name=self.name.text().strip() or "Máquina", bed_w=self.w.value(), bed_h=self.h.value(),
+                 smax=self.smax.value(), rapid=self.rapid.value(), baud=int(self.baud.currentText()))
+        it = self.lst.item(self._cur)
+        if it:
+            it.setText(m["name"] + ("   (activa)" if m["id"] == self.active else ""))
+
+    def _new_id(self):
+        import uuid
+        return uuid.uuid4().hex[:10]
+
+    def new(self):
+        self.ms.append(dict(id=self._new_id(), name="Nueva máquina", bed_w=300.0, bed_h=300.0,
+                            smax=1000, rapid=6000, baud=115200))
+        self._fill(len(self.ms) - 1)
+
+    def dup(self):
+        if self._cur is None:
+            return
+        m = dict(self.ms[self._cur])
+        m["id"] = self._new_id()
+        m["name"] += " (copia)"
+        m["copy_profiles_from"] = self.ms[self._cur]["id"]
+        self.ms.append(m)
+        self._fill(len(self.ms) - 1)
+
+    def delete(self):
+        if self._cur is None or len(self.ms) < 2:
+            return
+        m = self.ms[self._cur]
+        r = QtWidgets.QMessageBox.question(self, APP_NAME, f"¿Eliminar la máquina «{m['name']}»?")
+        if r != QtWidgets.QMessageBox.Yes:
+            return
+        self.ms.pop(self._cur)
+        if m["id"] == self.active:
+            self.active = self.ms[0]["id"]
+        self._fill(0)
 
     def save(self):
-        self.cfg.set("bed_w", self.w.value())
-        self.cfg.set("bed_h", self.h.value())
-        self.cfg.set("smax", self.smax.value())
-        self.cfg.set("rapid", self.rapid.value())
-        self.cfg.set("baud", int(self.baud.currentText()))
+        for m in self.ms:
+            src = m.pop("copy_profiles_from", None)
+            if src:
+                self.cfg.set_json(f"layer_profiles_{m['id']}",
+                                  self.cfg.get_json(f"layer_profiles_{src}", {}))
+        self.cfg.set_machines(self.ms)
+        self.cfg.set_active(self.active)
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -2193,13 +2438,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._updating = False
         self._est_timer = QtCore.QTimer(self, singleShot=True, interval=300)
         self._est_timer.timeout.connect(self.update_estimate)
+        self._undo = []           # historial de estados
+        self._undo_i = -1
+        self._restoring = False
+        self._undo_timer = QtCore.QTimer(self, singleShot=True, interval=350)
+        self._undo_timer.timeout.connect(self.push_undo)
         self._panel_timer = QtCore.QTimer(self, singleShot=True, interval=40)
         self._panel_timer.timeout.connect(self.refresh_transform_panel)
         self.speed_unit = self.cfg.speed_unit if self.cfg.speed_unit in ("mm/min", "mm/s") else "mm/min"
         self.current_color = "#000000"
         # perfiles de capa guardados: {color: {speed, power, passes}}
         self.layer_store = {}
-        for c, d in self.cfg.get_json("layer_profiles", {}).items():
+        for c, d in self.cfg.get_json(f"layer_profiles_{self.cfg.active_id}", {}).items():
             try:
                 self.layer_store[c] = Layer(c, True, int(d["speed"]), float(d["power"]),
                                             int(d["passes"]))
@@ -2238,6 +2488,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().addPermanentWidget(self.cmb_unit)
         self.statusBar().addPermanentWidget(self.lbl_state)
         self.apply_theme(self.cfg.dark)
+        self.push_undo()            # estado inicial (vacío)
 
         QtWidgets.QShortcut(QtGui.QKeySequence.Delete, self, self.delete_selected)
         QtWidgets.QShortcut(QtGui.QKeySequence.SelectAll, self, self.select_all)
@@ -2280,6 +2531,12 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
 
         m = mb.addMenu("&Editar")
+        self.act_undo = act(m, "Deshacer", self.undo, QtWidgets.QStyle.SP_ArrowBack, None, True)
+        self.act_undo.setShortcuts([QtGui.QKeySequence("Ctrl+Z")])
+        self.act_redo = act(m, "Rehacer", self.redo, QtWidgets.QStyle.SP_ArrowForward, None, True)
+        self.act_redo.setShortcuts([QtGui.QKeySequence("Ctrl+Y"), QtGui.QKeySequence("Ctrl+Shift+Z")])
+        tb.addSeparator()
+        m.addSeparator()
         act(m, "Seleccionar todo", self.select_all, None, None)
         act(m, "Duplicar", self.duplicate_selected, None, "Ctrl+D", True)
         act(m, "Eliminar", self.delete_selected, QtWidgets.QStyle.SP_TrashIcon, None, True)
@@ -2301,7 +2558,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         m = mb.addMenu("&Herramientas")
         act(m, "Calibración…", self.open_calibration, None, None, True)
-        act(m, "Configuración de la máquina…", self.open_settings, None, None)
+        act(m, "Máquinas (camas)…", self.open_settings, None, None)
         m.addSeparator()
         act(m, "Buscar actualizaciones", self.check_updates, None, None)
 
@@ -2319,7 +2576,29 @@ class MainWindow(QtWidgets.QMainWindow):
             return sa
         tabs.addTab(scrolled(self._build_layers_tab()), "Diseño y capas")
         tabs.addTab(scrolled(self._build_laser_tab()), "Láser")
-        dock.setWidget(tabs)
+        top = QtWidgets.QWidget()
+        tv = QtWidgets.QVBoxLayout(top)
+        tv.setContentsMargins(0, 0, 0, 0)
+        mh = QtWidgets.QHBoxLayout()
+        lbl = QtWidgets.QLabel("Máquina:")
+        fb = lbl.font()
+        fb.setBold(True)
+        lbl.setFont(fb)
+        self.cmb_machine = QtWidgets.QComboBox()
+        self.cmb_machine.setToolTip("Máquina (cama) activa: define el área de trabajo, la potencia "
+                                    "máxima y los perfiles de capa. El G-code se genera para ella.")
+        self.cmb_machine.currentIndexChanged.connect(self.switch_machine)
+        b = QtWidgets.QToolButton()
+        b.setText("⚙")
+        b.setToolTip("Gestionar máquinas (agregar, editar, duplicar, eliminar)")
+        b.clicked.connect(self.open_settings)
+        mh.addWidget(lbl)
+        mh.addWidget(self.cmb_machine, 1)
+        mh.addWidget(b)
+        tv.addLayout(mh)
+        tv.addWidget(tabs, 1)
+        self._fill_machine_combo()
+        dock.setWidget(top)
         dock.setMinimumWidth(430)
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
 
@@ -2520,6 +2799,7 @@ class MainWindow(QtWidgets.QMainWindow):
         s.bidir = self.img_bidir.isChecked()
         s.overscan = self.img_overscan.value()
         sel[0].dirty = True
+        self._undo_timer.start()
         d = {k: v for k, v in s.__dict__.items() if k != "enabled"}
         self.cfg.set_json("image_defaults", d)
         self._img_timer.start()
@@ -3053,13 +3333,56 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.fitInView(QtCore.QRectF(-10, -10, self.cfg.bed_w + 20, self.cfg.bed_h + 20),
                               Qt.KeepAspectRatio)
 
+    def _fill_machine_combo(self):
+        self.cmb_machine.blockSignals(True)
+        self.cmb_machine.clear()
+        for m in self.cfg.machines():
+            self.cmb_machine.addItem(f"{m['name']}  ({m['bed_w']:g}×{m['bed_h']:g})", m["id"])
+        self.cmb_machine.setCurrentIndex(max(0, self.cmb_machine.findData(self.cfg.active_id)))
+        self.cmb_machine.blockSignals(False)
+
+    def switch_machine(self, idx):
+        mid = self.cmb_machine.itemData(idx)
+        if not mid or mid == self.cfg.active_id:
+            return
+        self.save_layer_profiles()
+        self.cfg.set_active(mid)
+        self._load_machine_profiles()
+        self.after_machine_change()
+        self.log(f"Máquina activa: {self.cfg.machine()['name']} "
+                 f"({self.cfg.bed_w:g} × {self.cfg.bed_h:g} mm).")
+
+    def _load_machine_profiles(self):
+        """Carga los parámetros de capa guardados para la máquina activa."""
+        self.layer_store = {}
+        for c, d in self.cfg.get_json(f"layer_profiles_{self.cfg.active_id}", {}).items():
+            try:
+                self.layer_store[c] = Layer(c, True, int(d["speed"]), float(d["power"]), int(d["passes"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+        new = []
+        for l in self.layers:
+            nl = self.layer_store.setdefault(l.color, Layer(l.color))
+            nl.enabled, nl.show = l.enabled, l.show
+            new.append(nl)
+        self.layers = new
+        self.rebuild_layer_table()
+
+    def after_machine_change(self):
+        self.draw_bed()
+        self.fit_view()
+        self._fill_machine_combo()
+        self.update_estimate()
+
     def open_settings(self):
-        d = SettingsDialog(self.cfg, self)
+        old = self.cfg.active_id
+        self.save_layer_profiles()
+        d = MachinesDialog(self.cfg, self)
         if d.exec_():
             d.save()
-            self.draw_bed()
-            self.fit_view()
-            self.update_estimate()
+            if self.cfg.active_id != old:
+                self._load_machine_profiles()
+            self.after_machine_change()
 
     # ───────────────────────── diseño ─────────────────────────
     def design_items(self):
@@ -3210,7 +3533,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """Guarda velocidad, potencia y pasadas de cada color para las próximas sesiones."""
         for l in self.layers:
             self.layer_store[l.color] = l
-        self.cfg.set_json("layer_profiles", {
+        self.cfg.set_json(f"layer_profiles_{self.cfg.active_id}", {
             c: dict(speed=l.speed, power=l.power, passes=l.passes)
             for c, l in self.layer_store.items()})
 
@@ -3223,6 +3546,7 @@ class MainWindow(QtWidgets.QMainWindow):
         setattr(layer, attr, value)
         if attr == "show":
             self.apply_layer_visibility()
+            self._undo_timer.start()
             return
         if attr != "enabled":
             self.save_layer_profiles()
@@ -3561,6 +3885,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_transform_panel()
 
     def on_items_changed(self):
+        if not self._restoring:
+            self._undo_timer.start()
+            if hasattr(self, "act_undo"):
+                self.act_undo.setEnabled(True)
         if not self._updating:
             self._panel_timer.start()
         if self.preview_item is not None:
@@ -3577,6 +3905,104 @@ class MainWindow(QtWidgets.QMainWindow):
         t = estimate_time(job, self.cfg.rapid)
         self.lbl_est.setText(f"Tiempo estimado: {int(t // 60)} min {int(t % 60)} s "
                              f"(aprox., sin aceleraciones)")
+
+    # ───────────────────────── deshacer / rehacer ─────────────────────────
+    UNDO_MAX = 100
+
+    def _item_sig(self, it):
+        t, p = it.transform(), it.pos()
+        if isinstance(it, ImageItem):
+            return ("i", id(it.src), round(it.rect.width(), 4), round(p.x(), 4), round(p.y(), 4),
+                    round(t.m11(), 6), round(t.m22(), 6), tuple(sorted(it.settings.__dict__.items())))
+        return ("v", id(it.shapes), round(p.x(), 4), round(p.y(), 4), round(t.m11(), 6), round(t.m22(), 6))
+
+    def _signature(self):
+        items = sorted((self._item_sig(i) for i in self.all_items()), key=repr)
+        lays = tuple((l.color, l.speed, l.power, l.passes, l.enabled, l.show) for l in self.layers)
+        return (tuple(items), lays)
+
+    def _capture(self):
+        import copy
+        import dataclasses
+        items = []
+        for it in self.all_items():
+            t = it.transform()
+            pos = (it.pos().x(), it.pos().y())
+            if isinstance(it, ImageItem):
+                items.append(("i", it.name, it.src, it.rect.width(), copy.copy(it.settings), pos,
+                              (t.m11(), t.m22()), it.zValue()))
+            else:
+                items.append(("v", it.name, list(it.shapes), None, set(it.hidden_colors), pos,
+                              (t.m11(), t.m22()), it.zValue()))
+        return dict(items=items, layers=[dataclasses.replace(l) for l in self.layers],
+                    sig=self._signature())
+
+    def push_undo(self):
+        if self._restoring:
+            return
+        sig = self._signature()
+        if self._undo and self._undo[self._undo_i]["sig"] == sig:
+            return
+        del self._undo[self._undo_i + 1:]
+        self._undo.append(self._capture())
+        if len(self._undo) > self.UNDO_MAX:
+            self._undo.pop(0)
+        self._undo_i = len(self._undo) - 1
+        self._update_undo_actions()
+
+    def _restore(self, st):
+        import copy
+        import dataclasses
+        self._restoring = True
+        try:
+            self._clear_cut_marker()
+            for it in self.all_items():
+                self.scene.removeItem(it)
+            for kind, name, data, w, extra, pos, (sx, sy), z in st["items"]:
+                if kind == "i":
+                    it = ImageItem(name, data, w, copy.copy(extra))
+                else:
+                    it = DesignItem(name, data)
+                    it.hidden_colors = set(extra)
+                self.scene.addItem(it)
+                it.setTransform(QtGui.QTransform.fromScale(sx, sy))
+                it.setPos(*pos)
+                it.setZValue(z)
+                it.on_change = self.on_items_changed
+            self.layers = [dataclasses.replace(l) for l in st["layers"]]
+            for l in self.layers:
+                self.layer_store[l.color] = l
+            self.rebuild_layer_table()
+            self.apply_layer_visibility()
+            self._update_color_buttons()
+            self.save_layer_profiles()
+        finally:
+            self._restoring = False
+        st["sig"] = self._signature()     # los objetos nuevos tienen otra identidad
+        self._undo_timer.stop()
+        self.refresh_transform_panel()
+        self.update_estimate()
+        self._update_undo_actions()
+
+    def undo(self):
+        self._undo_timer.stop()
+        self.push_undo()            # guarda primero cualquier cambio pendiente
+        if self._undo_i > 0:
+            self._undo_i -= 1
+            self._restore(self._undo[self._undo_i])
+            self.statusBar().showMessage("Deshecho", 1500)
+
+    def redo(self):
+        self._undo_timer.stop()
+        if self._undo_i < len(self._undo) - 1:
+            self._undo_i += 1
+            self._restore(self._undo[self._undo_i])
+            self.statusBar().showMessage("Rehecho", 1500)
+
+    def _update_undo_actions(self):
+        if hasattr(self, "act_undo"):
+            self.act_undo.setEnabled(self._undo_i > 0)
+            self.act_redo.setEnabled(self._undo_i < len(self._undo) - 1)
 
     def open_preview(self):
         job = build_job(self.all_items(), self.layers)
@@ -3669,11 +4095,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
             if r != QtWidgets.QMessageBox.Yes:
                 return
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Guardar G-code", "trabajo.gcode",
-                                                        "G-code (*.gcode *.nc *.gc)")
+        mname = re.sub(r"[^\w\-]+", "_", self.cfg.machine()["name"]).strip("_") or "maquina"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, f"Guardar G-code para {self.cfg.machine()['name']}", f"{mname}_trabajo.gcode",
+            "G-code (*.gcode *.nc *.gc)")
         if not path:
             return
         lines = generate_gcode(job, self.cfg.smax, (0.0, 0.0), (0.0, 0.0))
+        lines.insert(6, f"; Machine: {self.cfg.machine()['name']} "
+                        f"({self.cfg.bed_w:g} x {self.cfg.bed_h:g} mm)")
         with open(path, "w", encoding="ascii", errors="ignore") as f:
             f.write("\n".join(lines) + "\n")
         self.log(f"G-code guardado: {path} ({len(lines)} líneas). Coordenadas absolutas: el "
@@ -3733,7 +4163,7 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 smax = int(float(val))
                 if smax != self.cfg.smax:
-                    self.cfg.set("smax", smax)
+                    self.cfg.set_machine_value("smax", smax)
                     self.log(f"ℹ Potencia máxima ajustada a S{smax} según $30 de la máquina.")
             except ValueError:
                 pass
