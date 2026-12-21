@@ -23,6 +23,7 @@ import time
 import queue
 import threading
 import json
+import tempfile
 from collections import deque
 from dataclasses import dataclass
 
@@ -37,7 +38,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -3768,6 +3769,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # ───────────────────────── cama / vista ─────────────────────────
     # ───────────────────────── camas de la hoja ─────────────────────────
     BED_GAP = 40.0      # separación entre camas en el lienzo (mm)
+    BED_COLS = 5        # camas por fila en el lienzo
 
     @staticmethod
     def _new_bed_dict(name, machine):
@@ -3816,16 +3818,25 @@ class MainWindow(QtWidgets.QMainWindow):
         return [it for it in items if self.bed_index_of_item(it, beds) == i]
 
     def layout_beds(self, owner=None):
-        """Coloca las camas en fila (izquierda a derecha) y mueve con ellas sus objetos."""
+        """Coloca las camas en una matriz de hasta BED_COLS columnas (la 6.ª va debajo de la 1.ª)
+        y mueve con cada cama sus objetos."""
         if owner is None:
             owner = {id(it): self.bed_index_of_item(it) for it in self.all_items()}
-        x = 0.0
+        n, C, gap = len(self.beds), self.BED_COLS, self.BED_GAP
+        sizes = [(float(self._bed_machine(b)["bed_w"]), float(self._bed_machine(b)["bed_h"])) for b in self.beds]
+        col_w = [max((sizes[i][0] for i in range(c, n, C)), default=0) for c in range(C)]
+        row_h = [max(sizes[i][1] for i in range(r * C, min(n, r * C + C))) for r in range((n + C - 1) // C)]
         moves = {}
+        top = row_h[0] if row_h else 0.0      # la primera fila apoya en y = 0; las demás, debajo
         for i, b in enumerate(self.beds):
-            if (b["ox"], b["oy"]) != (x, 0.0):
-                moves[i] = (x - b["ox"], -b["oy"])
-                b["ox"], b["oy"] = x, 0.0
-            x += float(self._bed_machine(b)["bed_w"]) + self.BED_GAP
+            r, c = divmod(i, C)
+            if c == 0 and r > 0:
+                top -= row_h[r - 1] + gap * 2      # más aire entre filas para la casilla «Cortada»
+            x = sum(col_w[:c]) + gap * c
+            y = top - sizes[i][1]                 # alineadas por arriba dentro de cada fila
+            if (b["ox"], b["oy"]) != (x, y):
+                moves[i] = (x - b["ox"], y - b["oy"])
+                b["ox"], b["oy"] = x, y
         if moves:
             for it in self.all_items():
                 d = moves.get(owner[id(it)])
@@ -3957,33 +3968,39 @@ class MainWindow(QtWidgets.QMainWindow):
             rr = self.scene.addRect(r, border)
             rr.setZValue(-18)
             self.bed_items.append(rr)
-            # título arriba a la izquierda (tamaño fijo en pantalla)
+            # número de la cama, discreto, en la esquina inferior derecha (tamaño fijo en pantalla)
             m = self._bed_machine(b)
-            t = QtWidgets.QGraphicsSimpleTextItem(f"{b['name']}\n{m['name']}  {m['bed_w']:g}×{m['bed_h']:g}")
+            num = str(i + 1)
+            if not re.fullmatch(r"Cama \d+", b["name"]):
+                num += f" · {b['name']}"
+            t = QtWidgets.QGraphicsSimpleTextItem(num)
             f = t.font()
-            f.setBold(active)
+            f.setBold(True)
+            f.setPointSizeF(f.pointSizeF() + 2)
             t.setFont(f)
             t.setToolTip(f"{b['name']} — {m['name']} ({m['bed_w']:g} × {m['bed_h']:g} mm)")
-            t.setBrush(QtGui.QColor(col if (active or cut) else
-                                    ("#dddddd" if getattr(self, "dark", False) else "#333333")))
+            tc = QtGui.QColor(col if (active or cut) else th["major"])
+            tc.setAlpha(200)
+            t.setBrush(tc)
             t.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations)
-            t.setPos(ox, oy + H)
-            t.setTransform(QtGui.QTransform.fromTranslate(0, -t.boundingRect().height() - 4))
-            t.setZValue(60)
+            t.setPos(ox + W, oy)
+            br = t.boundingRect()
+            t.setTransform(QtGui.QTransform.fromTranslate(-br.width() - 6, -br.height() - 3))
+            t.setZValue(-16)
             self.scene.addItem(t)
             self.bed_items.append(t)
-            # casilla «Cortada» arriba a la derecha
+            # casilla «Cortada» sobre la esquina superior derecha
             cb = QtWidgets.QCheckBox("Cortada")
             cb.setChecked(cut)
-            cb.setToolTip("Marca esta cama cuando ya la cortaste")
-            cb.setStyleSheet("QCheckBox { background: transparent; font-weight: bold; }")
+            cb.setToolTip(f"Marca «{b['name']}» cuando ya la cortaste")
+            cb.setStyleSheet(self._bed_check_css())
+            cb.setAttribute(Qt.WA_TranslucentBackground)
             cb.toggled.connect(lambda v, k=i: QtCore.QTimer.singleShot(0, lambda: self.set_bed_cut(k, v)))
             px = self.scene.addWidget(cb)
             px.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations)
             sz = cb.sizeHint()
             px.setPos(ox + W, oy + H)
-            # a la altura de la primera línea del título (nombre de la cama)
-            px.setTransform(QtGui.QTransform.fromTranslate(-sz.width(), -t.boundingRect().height() - 4))
+            px.setTransform(QtGui.QTransform.fromTranslate(-sz.width(), -sz.height() - 3))
             px.setZValue(61)
             self.bed_items.append(px)
         self.scene.setSceneRect(total.adjusted(-80, -80, 80, 120))
@@ -4001,6 +4018,29 @@ class MainWindow(QtWidgets.QMainWindow):
             self.head_item = self.scene.addPath(path, pen)
             self.head_item.setZValue(100)
             self.head_item.setVisible(False)
+
+    def _bed_check_css(self):
+        """Casilla con cuadrito siempre visible (claro y oscuro) y visto verde al marcarla."""
+        if not getattr(self, "_check_png", None):
+            pm = QtGui.QPixmap(32, 32)
+            pm.fill(Qt.transparent)
+            p = QtGui.QPainter(pm)
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            pen = QtGui.QPen(QtGui.QColor("white"), 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(7, 17), QtCore.QPointF(13, 23), QtCore.QPointF(25, 9)]))
+            p.end()
+            path = os.path.join(tempfile.gettempdir(), f"cutcam_check_{os.getpid()}.png")
+            pm.save(path)
+            self._check_png = path.replace("\\", "/")
+        dark = getattr(self, "dark", False)
+        fg, box, bg = ("#eeeeee", "#bbbbbb", "#2b2b2b") if dark else ("#222222", "#555555", "#ffffff")
+        return (f"QCheckBox {{ background: transparent; font-weight: bold; color: {fg}; spacing: 5px; }}"
+                f"QCheckBox::indicator {{ width: 15px; height: 15px; border: 2px solid {box};"
+                f" border-radius: 3px; background: {bg}; }}"
+                f"QCheckBox::indicator:hover {{ border-color: #1e88e5; }}"
+                f"QCheckBox::indicator:checked {{ background: #2e7d32; border-color: #2e7d32;"
+                f" image: url({self._check_png}); }}")
 
     def fit_view(self):
         r = QtCore.QRectF()

@@ -67,9 +67,9 @@ Para repetir un corte más adelante:
 
 **Hojas:** las pestañas sobre el lienzo son hojas de trabajo (Hoja 1, Hoja 2…). Se crean con **＋ Nueva hoja** o **Ctrl+T**. Doble clic en la pestaña para renombrarla.
 
-**Camas:** cada hoja puede tener **varias camas a la vista, una al lado de la otra**. Sirve para gestionar varios cortes a la vez y ver cuáles están listos. Para agregar una, usa **＋ Agregar cama a esta hoja** o el clic derecho en una zona vacía.
+**Camas:** cada hoja puede tener **varias camas a la vista**, ordenadas en una matriz de hasta 5 columnas (la 6.ª aparece debajo de la 1.ª, y así sucesivamente). Sirve para gestionar varios cortes a la vez y ver cuáles están listos. Para agregar una, usa **＋ Agregar cama a esta hoja** o el clic derecho en una zona vacía.
 
-- Cada cama muestra arriba su **nombre y su máquina**, y en la esquina superior derecha la casilla **☐ Cortada**.
+- Cada cama lleva su **número en la esquina inferior derecha** y la casilla **☐ Cortada** en la esquina superior derecha. La máquina de la cama activa se ve en el selector de arriba.
   - Al marcarla, la cama se pinta de verde.
   - La pestaña resume el avance, por ejemplo «Hoja 1 · 2/3 ✓».
 - **Cama activa** (borde azul): se elige con un clic en ella, o seleccionando uno de sus objetos.
