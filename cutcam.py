@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -556,7 +556,7 @@ class RasterOp:
         self.w, self.h = w, h
 
 
-def build_job(items, layers):
+def build_job(items, layers, start=(0.0, 0.0)):
     """Primero las imágenes (grabado) y luego las capas vectoriales en su orden."""
     job = []
     for it in items:
@@ -565,7 +565,7 @@ def build_job(items, layers):
             if grid is not None and grid.any():
                 r = it.scene_rect()
                 job.append(RasterOp(it.settings, grid, r.left(), r.top(), r.width(), r.height()))
-    pos = (0.0, 0.0)
+    pos = tuple(start)
     vitems = [i for i in items if not getattr(i, "is_image", False)]
     for lay in layers:
         if not lay.enabled:
@@ -580,6 +580,17 @@ def build_job(items, layers):
             pos = tuple(ordered[-1][-1])
             job.append(VectorOp(lay, ordered))
     return job
+
+
+def translate_job(job, dx, dy):
+    """Copia del trabajo desplazada (dx, dy): de coordenadas del lienzo a las de una cama."""
+    out = []
+    for op in job:
+        if op.kind == "vector":
+            out.append(VectorOp(op.layer, [p + [dx, dy] for p in op.polys]))
+        else:
+            out.append(RasterOp(op.s, op.grid, op.x0 + dx, op.y0 + dy, op.w, op.h))
+    return out
 
 
 def job_bounds(job):
@@ -989,19 +1000,23 @@ def project_to_dict(plates, active, profiles, machines):
                 base.update(shapes=[[c, [q.tolist() for q in polys]] for c, polys in data],
                             hidden=sorted(extra))
             items.append(base)
-        m = machines[p["machine"]]
-        out.append(dict(name=p["name"], items=items,
-                        machine=dict(id=m["id"], name=m["name"], bed_w=m["bed_w"], bed_h=m["bed_h"]),
+        beds = []
+        for b in p["beds"]:
+            m = machines[b["machine"]]
+            beds.append(dict(name=b["name"], ox=b["ox"], oy=b["oy"], cut=bool(b.get("cut")),
+                             machine=dict(id=m["id"], name=m["name"], bed_w=m["bed_w"], bed_h=m["bed_h"])))
+        out.append(dict(name=p["name"], items=items, beds=beds, active_bed=p.get("bed_i", 0),
                         layers=[dict(color=l.color, enabled=l.enabled, show=l.show) for l in st["layers"]]))
     mparams = {}
     for p in out:
-        mid = p["machine"]["id"]
         used = {l["color"] for l in p["layers"]}
-        d = mparams.setdefault(mid, {})
-        for c, l in profiles[mid].items():
-            if c in used:
-                d[c] = dict(speed=l.speed, power=l.power, passes=l.passes, name=l.name)
-    return dict(format="cutcam-project", version=2, app_version=APP_VERSION,
+        for b in p["beds"]:
+            mid = b["machine"]["id"]
+            d = mparams.setdefault(mid, {})
+            for c, l in profiles[mid].items():
+                if c in used:
+                    d[c] = dict(speed=l.speed, power=l.power, passes=l.passes, name=l.name)
+    return dict(format="cutcam-project", version=3, app_version=APP_VERSION,
                 machine_params=mparams, active_plate=active, plates=out)
 
 
@@ -1026,10 +1041,16 @@ def project_from_dict(d):
                               bool(it.get("locked", False))))
         layers = [Layer(l["color"], bool(l.get("enabled", True)), show=bool(l.get("show", True)))
                   for l in p["layers"]]
+        if "beds" in p:                                          # versión 3
+            beds = [dict(name=b["name"], ox=float(b.get("ox", 0)), oy=float(b.get("oy", 0)),
+                         cut=bool(b.get("cut", False)), machine=b.get("machine", {})) for b in p["beds"]]
+        else:                                                    # versiones 1 y 2: una cama por pestaña
+            beds = [dict(name="Cama 1", ox=0.0, oy=0.0, cut=False,
+                         machine=p.get("machine") or d.get("machine", {}))]
         plates.append(dict(name=p["name"], state=dict(items=items, layers=layers, sig=None),
-                           machine=p.get("machine") or d.get("machine", {})))
+                           beds=beds, bed_i=int(p.get("active_bed", 0))))
     if not plates:
-        raise ValueError("El proyecto no tiene camas.")
+        raise ValueError("El proyecto no tiene hojas.")
 
     def conv(dd):
         return {c: dict(speed=int(v["speed"]), power=float(v["power"]), passes=int(v["passes"]),
@@ -1438,7 +1459,9 @@ class Canvas(QtWidgets.QGraphicsView):
     sig_cut_point = pyqtSignal(float, float, float)          # x, y, tolerancia (mm)
     sig_cut_line = pyqtSignal(float, float, float, float)    # cuchilla
     sig_resize_info = pyqtSignal(float, float)               # ancho, alto mientras se escala
-    sig_context = pyqtSignal(float, float, QtCore.QPoint)    # x, y en la cama + posición global
+    sig_context = pyqtSignal(float, float, QtCore.QPoint)    # x, y en el lienzo + posición global
+    sig_bed_context = pyqtSignal(float, float, QtCore.QPoint)  # clic derecho en un área vacía
+    sig_click = pyqtSignal(float, float)                     # clic izquierdo (para activar la cama)
 
     DRAG_TOOLS = ("line", "rect", "ellipse", "polygon")
 
@@ -1465,6 +1488,7 @@ class Canvas(QtWidgets.QGraphicsView):
         self.get_rect = None       # (items) -> QRectF de la selección
         self.keep_ratio = None     # () -> bool (casilla "Mantener proporción")
         self._resize = None
+        self.ruler_origin = (0.0, 0.0)   # origen de las reglas = esquina de la cama activa
         self.setViewportUpdateMode(QtWidgets.QGraphicsView.FullViewportUpdate)
         # reglas
         S = Ruler.SIZE
@@ -1605,13 +1629,18 @@ class Canvas(QtWidgets.QGraphicsView):
         if self.tool != "select":
             return
         DesignItem.pick_width = self._px_to_mm(10)
-        it = self.itemAt(e.pos())
-        while it is not None and not isinstance(it, (DesignItem, ImageItem)):
-            it = it.parentItem()
-        if it is not None and not it.isSelected():
+        it = None
+        for cand in self.items(e.pos()):
+            if isinstance(cand, (DesignItem, ImageItem)) and cand.isVisible():
+                it = cand
+                break
+        p = self.mapToScene(e.pos())
+        if it is None:
+            self.sig_bed_context.emit(p.x(), p.y(), e.globalPos())
+            return
+        if not it.isSelected():
             self.scene().clearSelection()
             it.setSelected(True)
-        p = self.mapToScene(e.pos())
         self.sig_context.emit(p.x(), p.y(), e.globalPos())
 
     @staticmethod
@@ -1700,6 +1729,9 @@ class Canvas(QtWidgets.QGraphicsView):
             self._start = self._scene_pt(e)
             self._press_px = e.pos()
             return
+        if e.button() == Qt.LeftButton:
+            p = self.mapToScene(e.pos())
+            self.sig_click.emit(p.x(), p.y())
         if self.tool == "select" and e.button() == Qt.LeftButton:
             name, items, r = self._handle_at(e.pos())
             if name:
@@ -1749,7 +1781,8 @@ class Canvas(QtWidgets.QGraphicsView):
             return
         x, y = self._scene_pt(e)
         self.sig_mouse.emit(x, y)
-        self.hruler.cursor_val, self.vruler.cursor_val = x, y
+        self.hruler.cursor_val = x - self.ruler_origin[0]
+        self.vruler.cursor_val = y - self.ruler_origin[1]
         self.update_rulers()
         if self.tool in self.DRAG_TOOLS and self._start is not None:
             x, y = self._constrain(x, y, e.modifiers())
@@ -2301,14 +2334,15 @@ class Ruler(QtWidgets.QWidget):
         fg = pal.color(QtGui.QPalette.WindowText)
         p.setPen(fg)
         vp = self.view.viewport()
+        ox, oy = getattr(self.view, "ruler_origin", (0.0, 0.0))
         if self.horizontal:
             n = vp.width()
-            a = self.view.mapToScene(QtCore.QPoint(0, 0)).x()
-            b = self.view.mapToScene(QtCore.QPoint(n, 0)).x()
+            a = self.view.mapToScene(QtCore.QPoint(0, 0)).x() - ox
+            b = self.view.mapToScene(QtCore.QPoint(n, 0)).x() - ox
         else:
             n = vp.height()
-            a = self.view.mapToScene(QtCore.QPoint(0, 0)).y()   # arriba (Y mayor)
-            b = self.view.mapToScene(QtCore.QPoint(0, n)).y()
+            a = self.view.mapToScene(QtCore.QPoint(0, 0)).y() - oy   # arriba (Y mayor)
+            b = self.view.mapToScene(QtCore.QPoint(0, n)).y() - oy
         if n <= 0 or abs(b - a) < 1e-9:
             return
         ppm = n / abs(b - a)
@@ -2789,15 +2823,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plate_tabs.setMovable(True)
         self.plate_tabs.setExpanding(False)
         self.plate_tabs.setDocumentMode(True)
-        self.plate_tabs.setToolTip("Camas: cada una guarda su propio diseño con la misma máquina y los "
-                                   "mismos parámetros de capas.\nDoble clic para renombrar.")
+        self.plate_tabs.setToolTip("Hojas de trabajo: cada una puede tener varias camas.\n"
+                                   "Doble clic para renombrar.")
         b_new = QtWidgets.QToolButton()
-        b_new.setText("＋ Nueva cama")
+        b_new.setText("＋ Nueva hoja")
+        b_new.setToolTip("Nueva hoja (pestaña) de trabajo  [Ctrl+T]")
         b_new.setAutoRaise(True)
         b_new.clicked.connect(lambda: self.new_plate())
         trow.addWidget(self.plate_tabs)
         trow.addWidget(b_new)
         trow.addStretch(1)
+        b_bed = QtWidgets.QToolButton()
+        b_bed.setText("＋ Agregar cama a esta hoja")
+        b_bed.setAutoRaise(True)
+        b_bed.setToolTip("Agrega otra cama (espacio de trabajo) junto a las demás de esta hoja")
+        b_bed.clicked.connect(lambda: self.add_bed())
         mrow = QtWidgets.QHBoxLayout()
         mrow.setContentsMargins(6, 2, 6, 2)
         lbl = QtWidgets.QLabel("Máquina de esta cama: ")
@@ -2821,20 +2861,24 @@ class MainWindow(QtWidgets.QMainWindow):
         mrow.addWidget(self.cmb_machine)
         mrow.addWidget(b_m)
         mrow.addStretch(1)
+        mrow.addWidget(b_bed)
         cv.addLayout(trow)
         cv.addLayout(mrow)
         cv.addWidget(self.canvas, 1)
         self.setCentralWidget(central)
-        self.plates = [dict(name="Cama 1", state=None, undo=None, undo_i=-1, machine=self.cfg.active_id)]
+        # pestañas = hojas; cada hoja tiene una o varias camas visibles a la vez
+        self.plates = [dict(name="Hoja 1", state=None, undo=None, undo_i=-1, bed_i=0,
+                            beds=[self._new_bed_dict("Cama 1", self.cfg.active_id)])]
         self.plate_i = 0
-        self.plate_tabs.addTab("Cama 1")
+        self.plate_tabs.addTab("Hoja 1")
         self._fill_machine_combo()
         self.plate_tabs.currentChanged.connect(self.switch_plate)
         self.plate_tabs.tabCloseRequested.connect(self.close_plate)
         self.plate_tabs.tabMoved.connect(self._plate_moved)
         self.plate_tabs.tabBarDoubleClicked.connect(self.rename_plate)
         self.canvas.sig_mouse.connect(
-            lambda x, y: self.lbl_mouse.setText(f"X {x:7.1f}   Y {y:7.1f} mm"))
+            lambda x, y: self.lbl_mouse.setText(
+                f"X {x - self.bed['ox']:7.1f}   Y {y - self.bed['oy']:7.1f} mm   ({self.bed['name']})"))
         self.canvas.sig_files.connect(self.import_files)
         self.canvas.sig_shape.connect(self.create_shape)
         self.canvas.sig_text.connect(self.insert_text)
@@ -2870,6 +2914,9 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QShortcut(QtGui.QKeySequence.SelectAll, self, self.select_all)
         self.canvas.sig_cut_point.connect(self.cut_at_point)
         self.canvas.sig_context.connect(self.context_menu)
+        self.canvas.sig_bed_context.connect(self.bed_context_menu)
+        self.canvas.sig_click.connect(
+            lambda x, y: QtCore.QTimer.singleShot(0, lambda: self.set_active_bed(self.bed_index_at(x, y))))
         self.canvas.get_sel = self.editable
         self.canvas.get_locked = lambda: [i for i in self.selected_items() if i.locked]
         self.canvas.get_rect = self.selection_rect
@@ -3719,33 +3766,229 @@ class MainWindow(QtWidgets.QMainWindow):
         self._calib.raise_()
 
     # ───────────────────────── cama / vista ─────────────────────────
+    # ───────────────────────── camas de la hoja ─────────────────────────
+    BED_GAP = 40.0      # separación entre camas en el lienzo (mm)
+
+    @staticmethod
+    def _new_bed_dict(name, machine):
+        return dict(name=name, machine=machine, ox=0.0, oy=0.0, cut=False)
+
+    @property
+    def beds(self):
+        return self.plates[self.plate_i]["beds"]
+
+    @property
+    def bed_i(self):
+        p = self.plates[self.plate_i]
+        p["bed_i"] = min(max(p.get("bed_i", 0), 0), len(p["beds"]) - 1)
+        return p["bed_i"]
+
+    @property
+    def bed(self):
+        return self.beds[self.bed_i]
+
+    def _bed_machine(self, b):
+        return self._machine_by_id(b.get("machine")) or self.cfg.machine()
+
+    def bed_rect(self, b):
+        m = self._bed_machine(b)
+        return QtCore.QRectF(b["ox"], b["oy"], float(m["bed_w"]), float(m["bed_h"]))
+
+    def bed_index_at(self, x, y, beds=None):
+        beds = self.beds if beds is None else beds
+        best, bd = 0, 1e18
+        for i, b in enumerate(beds):
+            r = self.bed_rect(b)
+            if r.contains(QtCore.QPointF(x, y)):
+                return i
+            dx = max(r.left() - x, 0, x - r.right())
+            dy = max(r.top() - y, 0, y - r.bottom())
+            if dx * dx + dy * dy < bd:
+                best, bd = i, dx * dx + dy * dy
+        return best
+
+    def bed_index_of_item(self, it, beds=None):
+        c = it.scene_rect().center()
+        return self.bed_index_at(c.x(), c.y(), beds)
+
+    def items_of_bed(self, i, items=None, beds=None):
+        items = self.all_items() if items is None else items
+        return [it for it in items if self.bed_index_of_item(it, beds) == i]
+
+    def layout_beds(self, owner=None):
+        """Coloca las camas en fila (izquierda a derecha) y mueve con ellas sus objetos."""
+        if owner is None:
+            owner = {id(it): self.bed_index_of_item(it) for it in self.all_items()}
+        x = 0.0
+        moves = {}
+        for i, b in enumerate(self.beds):
+            if (b["ox"], b["oy"]) != (x, 0.0):
+                moves[i] = (x - b["ox"], -b["oy"])
+                b["ox"], b["oy"] = x, 0.0
+            x += float(self._bed_machine(b)["bed_w"]) + self.BED_GAP
+        if moves:
+            for it in self.all_items():
+                d = moves.get(owner[id(it)])
+                if d:
+                    it.moveBy(*d)
+        self.draw_bed()
+
+    def set_active_bed(self, i):
+        if not (0 <= i < len(self.beds)) or i == self.bed_i:
+            return
+        self.plates[self.plate_i]["bed_i"] = i
+        self._activate_machine(self._bed_machine(self.bed)["id"])
+        self.draw_bed()
+        self._refresh_plate_labels()
+        self.update_estimate()
+        self.statusBar().showMessage(f"Cama activa: {self.bed['name']}", 2000)
+
+    def add_bed(self):
+        n = len(self.beds) + 1
+        names = {b["name"] for b in self.beds}
+        while f"Cama {n}" in names:
+            n += 1
+        self._step(self._add_bed, f"Cama {n}")
+
+    def _add_bed(self, name):
+        self.beds.append(self._new_bed_dict(name, self._bed_machine(self.bed)["id"]))
+        self.plates[self.plate_i]["bed_i"] = len(self.beds) - 1
+        self.layout_beds()
+        self.fit_view()
+        self._refresh_plate_labels()
+        self._mark_dirty()
+
+    def remove_bed(self, i):
+        if len(self.beds) < 2:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "La hoja debe tener al menos una cama. "
+                                              "Para quitarla, cierra la hoja.")
+            return
+        its = self.items_of_bed(i)
+        if its:
+            r = QtWidgets.QMessageBox.question(
+                self, APP_NAME, f"«{self.beds[i]['name']}» tiene {len(its)} objeto(s). "
+                "¿Eliminar la cama y su contenido?")
+            if r != QtWidgets.QMessageBox.Yes:
+                return
+
+        def do():
+            for it in its:
+                self.scene.removeItem(it)
+            self.beds.pop(i)
+            self.plates[self.plate_i]["bed_i"] = max(0, min(self.bed_i, len(self.beds) - 1))
+            self.layout_beds()
+            self._activate_machine(self._bed_machine(self.bed)["id"])
+            self.sync_layers()
+            self._refresh_plate_labels()
+            self._mark_dirty()
+        self._step(do)
+
+    def rename_bed(self, i):
+        name, ok = QtWidgets.QInputDialog.getText(self, "Renombrar cama", "Nombre de la cama:",
+                                                  text=self.beds[i]["name"])
+        if ok and name.strip():
+            self.beds[i]["name"] = name.strip()
+            self.draw_bed()
+            self._refresh_plate_labels()
+            self._mark_dirty()
+
+    def set_bed_cut(self, i, cut):
+        if self.beds[i].get("cut") == bool(cut):
+            return
+        self.beds[i]["cut"] = bool(cut)
+        self.draw_bed()
+        self._refresh_plate_labels()
+        self._mark_dirty()
+        self._undo_timer.start()
+
+    def bed_context_menu(self, x, y, gpos):
+        i = self.bed_index_at(x, y)
+        b = self.beds[i]
+        m = QtWidgets.QMenu(self)
+        m.addAction(f"Activar «{b['name']}»", lambda: self.set_active_bed(i)).setEnabled(i != self.bed_i)
+        m.addAction("Marcar como pendiente" if b.get("cut") else "Marcar como cortada",
+                    lambda: self.set_bed_cut(i, not b.get("cut")))
+        m.addAction("Renombrar cama…", lambda: self.rename_bed(i))
+        m.addSeparator()
+        if getattr(self, "clipboard", None):
+            m.addAction("Pegar aquí", lambda: self.paste((x, y)))
+            m.addSeparator()
+        m.addAction("＋ Agregar cama", self.add_bed)
+        m.addAction("Eliminar esta cama", lambda: self.remove_bed(i)).setEnabled(len(self.beds) > 1)
+        m.exec_(gpos)
+
     def draw_bed(self):
+        """Dibuja todas las camas de la hoja: área, cuadrícula, título y casilla «Cortada»."""
         for it in self.bed_items:
             self.scene.removeItem(it)
         self.bed_items = []
-        W, H = self.cfg.bed_w, self.cfg.bed_h
         th = self.theme()
-        bed = self.scene.addRect(0, 0, W, H, QtGui.QPen(Qt.NoPen), QtGui.QBrush(QtGui.QColor(th["bed"])))
-        bed.setZValue(-20)
-        self.bed_items.append(bed)
-        for x in range(0, int(W) + 1, 10):
-            pen = QtGui.QPen(QtGui.QColor(th["major"] if x % 50 == 0 else th["minor"]))
-            pen.setCosmetic(True)
-            ln = self.scene.addLine(x, 0, x, H, pen)
-            ln.setZValue(-19)
-            self.bed_items.append(ln)
-        for y in range(0, int(H) + 1, 10):
-            pen = QtGui.QPen(QtGui.QColor(th["major"] if y % 50 == 0 else th["minor"]))
-            pen.setCosmetic(True)
-            ln = self.scene.addLine(0, y, W, y, pen)
-            ln.setZValue(-19)
-            self.bed_items.append(ln)
-        border = QtGui.QPen(QtGui.QColor(th["border"]))
-        border.setCosmetic(True)
-        r = self.scene.addRect(0, 0, W, H, border)
-        r.setZValue(-18)
-        self.bed_items.append(r)
-        self.scene.setSceneRect(-60, -60, W + 120, H + 120)
+        total = QtCore.QRectF()
+        for i, b in enumerate(self.beds):
+            r = self.bed_rect(b)
+            total = total.united(r)
+            ox, oy, W, H = r.x(), r.y(), r.width(), r.height()
+            active = i == self.bed_i
+            cut = b.get("cut", False)
+            bed = self.scene.addRect(r, QtGui.QPen(Qt.NoPen), QtGui.QBrush(QtGui.QColor(th["bed"])))
+            bed.setZValue(-20)
+            self.bed_items.append(bed)
+            for x in range(0, int(W) + 1, 10):
+                pen = QtGui.QPen(QtGui.QColor(th["major"] if x % 50 == 0 else th["minor"]))
+                pen.setCosmetic(True)
+                ln = self.scene.addLine(ox + x, oy, ox + x, oy + H, pen)
+                ln.setZValue(-19)
+                self.bed_items.append(ln)
+            for y in range(0, int(H) + 1, 10):
+                pen = QtGui.QPen(QtGui.QColor(th["major"] if y % 50 == 0 else th["minor"]))
+                pen.setCosmetic(True)
+                ln = self.scene.addLine(ox, oy + y, ox + W, oy + y, pen)
+                ln.setZValue(-19)
+                self.bed_items.append(ln)
+            if cut:      # cama cortada: velo verde
+                veil = self.scene.addRect(r, QtGui.QPen(Qt.NoPen),
+                                          QtGui.QBrush(QtGui.QColor(46, 160, 67, 45)))
+                veil.setZValue(-17)
+                self.bed_items.append(veil)
+            col = "#2e7d32" if cut else ("#1e88e5" if active else th["border"])
+            border = QtGui.QPen(QtGui.QColor(col))
+            border.setCosmetic(True)
+            border.setWidthF(3 if (active or cut) else 1)
+            rr = self.scene.addRect(r, border)
+            rr.setZValue(-18)
+            self.bed_items.append(rr)
+            # título arriba a la izquierda (tamaño fijo en pantalla)
+            m = self._bed_machine(b)
+            t = QtWidgets.QGraphicsSimpleTextItem(f"{b['name']}\n{m['name']}  {m['bed_w']:g}×{m['bed_h']:g}")
+            f = t.font()
+            f.setBold(active)
+            t.setFont(f)
+            t.setToolTip(f"{b['name']} — {m['name']} ({m['bed_w']:g} × {m['bed_h']:g} mm)")
+            t.setBrush(QtGui.QColor(col if (active or cut) else
+                                    ("#dddddd" if getattr(self, "dark", False) else "#333333")))
+            t.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations)
+            t.setPos(ox, oy + H)
+            t.setTransform(QtGui.QTransform.fromTranslate(0, -t.boundingRect().height() - 4))
+            t.setZValue(60)
+            self.scene.addItem(t)
+            self.bed_items.append(t)
+            # casilla «Cortada» arriba a la derecha
+            cb = QtWidgets.QCheckBox("Cortada")
+            cb.setChecked(cut)
+            cb.setToolTip("Marca esta cama cuando ya la cortaste")
+            cb.setStyleSheet("QCheckBox { background: transparent; font-weight: bold; }")
+            cb.toggled.connect(lambda v, k=i: QtCore.QTimer.singleShot(0, lambda: self.set_bed_cut(k, v)))
+            px = self.scene.addWidget(cb)
+            px.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations)
+            sz = cb.sizeHint()
+            px.setPos(ox + W, oy + H)
+            # a la altura de la primera línea del título (nombre de la cama)
+            px.setTransform(QtGui.QTransform.fromTranslate(-sz.width(), -t.boundingRect().height() - 4))
+            px.setZValue(61)
+            self.bed_items.append(px)
+        self.scene.setSceneRect(total.adjusted(-80, -80, 80, 120))
+        self.canvas.ruler_origin = (self.bed["ox"], self.bed["oy"])
+        self.canvas.update_rulers()
         # marcador del cabezal
         if self.head_item is None:
             pen = QtGui.QPen(QtGui.QColor("#e53935"))
@@ -3760,8 +4003,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self.head_item.setVisible(False)
 
     def fit_view(self):
-        self.canvas.fitInView(QtCore.QRectF(-10, -10, self.cfg.bed_w + 20, self.cfg.bed_h + 20),
-                              Qt.KeepAspectRatio)
+        r = QtCore.QRectF()
+        for b in self.beds:
+            r = r.united(self.bed_rect(b))
+        self.canvas.fitInView(r.adjusted(-15, -15, 15, 30), Qt.KeepAspectRatio)
+
+    def bed_job(self, i=None, items=None, beds=None, layers=None):
+        """Trabajo de una cama, en coordenadas de esa cama (origen en su esquina inf. izq.)."""
+        beds = self.beds if beds is None else beds
+        i = self.bed_i if i is None else i
+        b = beds[i]
+        its = self.items_of_bed(i, items, beds)
+        job = build_job(its, self.layers if layers is None else layers, start=(b["ox"], b["oy"]))
+        return translate_job(job, -b["ox"], -b["oy"])
 
     def _fill_machine_combo(self):
         self.cmb_machine.blockSignals(True)
@@ -3776,19 +4030,25 @@ class MainWindow(QtWidgets.QMainWindow):
         mid = self.cmb_machine.itemData(idx)
         if not mid or mid == self.cfg.active_id:
             return
-        self._activate_machine(mid, fit=True)
-        self.plates[self.plate_i]["machine"] = mid
+        self._activate_machine(mid)
+        self.bed["machine"] = mid
+        self.layout_beds()
+        self.fit_view()
         self._refresh_plate_labels()
         self._mark_dirty()
-        self.log(f"{self.plates[self.plate_i]['name']}: máquina {self.cfg.machine()['name']} "
+        self.log(f"{self.bed['name']}: máquina {self.cfg.machine()['name']} "
                  f"({self.cfg.bed_w:g} × {self.cfg.bed_h:g} mm).")
 
     def _machine_by_id(self, mid):
         return next((m for m in self.cfg.machines() if m["id"] == mid), None)
 
-    def _plate_machine_id(self, i):
-        mid = self.plates[i].get("machine")
-        return mid if self._machine_by_id(mid) else self.cfg.active_id
+    def _fix_bed_machines(self):
+        """Camas cuya máquina ya no existe pasan a la máquina activa."""
+        ids = {m["id"] for m in self.cfg.machines()}
+        for p in self.plates:
+            for b in p["beds"]:
+                if b.get("machine") not in ids:
+                    b["machine"] = self.cfg.active_id
 
     def _activate_machine(self, mid, fit=False):
         """Pone 'mid' como máquina activa: perfiles de capa, cama dibujada y selector."""
@@ -3851,11 +4111,9 @@ class MainWindow(QtWidgets.QMainWindow):
             d.save()
             if self.cfg.active_id != old:
                 self._load_machine_profiles()
-            ids = {m["id"] for m in self.cfg.machines()}
-            for p in self.plates:                      # camas con máquinas eliminadas
-                if p.get("machine") not in ids:
-                    p["machine"] = self.cfg.active_id
-            self.plates[self.plate_i]["machine"] = self.cfg.active_id
+            self._fix_bed_machines()
+            self.bed["machine"] = self.cfg.active_id
+            self.layout_beds()
             self.after_machine_change()
 
     # ───────────────────────── diseño ─────────────────────────
@@ -3920,9 +4178,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     else path + PROJECT_EXT
         self._save_current_plate()
         try:
-            mids = {self._plate_machine_id(i) for i in range(len(self.plates))}
-            for i in range(len(self.plates)):
-                self.plates[i]["machine"] = self._plate_machine_id(i)
+            self._fix_bed_machines()
+            mids = {b["machine"] for p in self.plates for b in p["beds"]}
             data = project_to_dict(self.plates, self.plate_i,
                                    {m: self._profiles_of(m) for m in mids},
                                    {m: self._machine_by_id(m) for m in mids})
@@ -3966,14 +4223,16 @@ class MainWindow(QtWidgets.QMainWindow):
         missing = set()
         remap = {}
         for p in plates:
-            pm = p.get("machine") or {}
-            mid = pm.get("id")
-            if mid not in ids:
-                missing.add(pm.get("name", "?"))
-                remap[mid] = self.cfg.active_id
-                p["machine_id"] = self.cfg.active_id
-            else:
-                p["machine_id"] = mid
+            for b in p["beds"]:
+                pm = b.get("machine") or {}
+                mid = pm.get("id")
+                b["_size"] = (float(pm.get("bed_w", 0) or 0), float(pm.get("bed_h", 0) or 0))
+                if mid not in ids:
+                    missing.add(pm.get("name", "?"))
+                    remap[mid] = self.cfg.active_id
+                    b["machine"] = self.cfg.active_id
+                else:
+                    b["machine"] = mid
         for name in missing:
             self.log(f"⚠ La máquina «{name}» del proyecto no existe aquí; esas camas usan "
                      f"{self.cfg.machine()['name']}.")
@@ -4009,10 +4268,11 @@ class MainWindow(QtWidgets.QMainWindow):
                         lay.name = p["name"]
             self.cfg.set_json(f"layer_profiles_{local_mid}", {
                 c: dict(speed=l.speed, power=l.power, passes=l.passes, name=l.name) for c, l in store.items()})
-        self._activate_machine(plates[active]["machine_id"], fit=True)
-        # camas
-        self.plates = [dict(name=p["name"], state=p["state"], undo=None, undo_i=-1,
-                            machine=p["machine_id"]) for p in plates]
+        # hojas y camas
+        self.plates = [dict(name=p["name"], state=p["state"], undo=None, undo_i=-1, beds=p["beds"],
+                            bed_i=min(max(p["bed_i"], 0), len(p["beds"]) - 1)) for p in plates]
+        self.plate_i = active
+        self._activate_machine(self._bed_machine(self.bed)["id"], fit=True)
         self.plate_tabs.blockSignals(True)
         while self.plate_tabs.count():
             self.plate_tabs.removeTab(0)
@@ -4022,6 +4282,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plate_tabs.setCurrentIndex(active)
         self.plate_tabs.blockSignals(False)
         self._restore(self.plates[active]["state"], shared_params=True)
+        # a qué cama pertenece cada objeto, según el tamaño con que se guardó cada cama
+        owner = {}
+        for it in self.all_items():
+            c = it.scene_rect().center()
+            best, bd = 0, 1e18
+            for k, b in enumerate(self.beds):
+                w, h = b.get("_size") or (0, 0)
+                r = QtCore.QRectF(b["ox"], b["oy"], w, h) if w and h else self.bed_rect(b)
+                dx = max(r.left() - c.x(), 0, c.x() - r.right())
+                dy = max(r.top() - c.y(), 0, c.y() - r.bottom())
+                if dx * dx + dy * dy < bd:
+                    best, bd = k, dx * dx + dy * dy
+            owner[id(it)] = best
+        for p in self.plates:
+            for b in p["beds"]:
+                b.pop("_size", None)
+        self.layout_beds(owner)
         self.sync_layers()
         self._undo, self._undo_i = [], -1
         self.push_undo()
@@ -4031,7 +4308,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_title()
         self.fit_view()
         n = sum(len(p["state"]["items"]) for p in self.plates)
-        self.log(f"Proyecto abierto: {path} ({len(self.plates)} cama(s), {n} objeto(s)).")
+        self.log(f"Proyecto abierto: {path} ({len(self.plates)} hoja(s), "
+                 f"{sum(len(p['beds']) for p in self.plates)} cama(s), {n} objeto(s)).")
 
     def import_files(self, files):
         for path in files:
@@ -4062,7 +4340,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             name = os.path.basename(path)
             # colocar en la esquina inferior izquierda con un pequeño margen
-            placed = [(c, [p + [10.0, 10.0] for p in polys]) for c, polys in shapes]
+            o = (self.bed["ox"] + 10.0, self.bed["oy"] + 10.0)      # en la cama activa
+            placed = [(c, [p + o for p in polys]) for c, polys in shapes]
             self.scene.clearSelection()
             if len(placed) > self.MAX_SEPARATE:
                 items = [self.add_shapes_item(name, placed)]
@@ -4094,7 +4373,7 @@ class MainWindow(QtWidgets.QMainWindow):
         item = ImageItem(os.path.basename(path), gray, w_mm, settings)
         item.on_change = self.on_items_changed
         self.scene.addItem(item)
-        item.setPos(10, 10)
+        item.setPos(self.bed["ox"] + 10, self.bed["oy"] + 10)
         self.scene.clearSelection()
         item.setSelected(True)
         r = item.scene_rect()
@@ -4253,8 +4532,9 @@ class MainWindow(QtWidgets.QMainWindow):
         sel = self.editable()
         if sel:
             c = self.selection_rect(sel).center()
+            bc = self.bed_rect(self.beds[self.bed_index_at(c.x(), c.y())]).center()
             for it in sel:
-                it.moveBy(self.cfg.bed_w / 2 - c.x(), self.cfg.bed_h / 2 - c.y())
+                it.moveBy(bc.x() - c.x(), bc.y() - c.y())
 
     def _step(self, fn, *a):
         """Ejecuta una acción como un paso propio del historial de deshacer."""
@@ -4319,7 +4599,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not sel:
             return
         to_bed = self.cmb_align.currentIndex() == 1 or len(allsel) == 1
-        T = QtCore.QRectF(0, 0, self.cfg.bed_w, self.cfg.bed_h) if to_bed else self.selection_rect(allsel)
+        T = self.bed_rect(self.beds[self.bed_index_of_item(allsel[0])]) if to_bed else self.selection_rect(allsel)
         for it in sel:
             r = it.scene_rect()
             dx = dy = 0.0
@@ -4696,6 +4976,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def refresh_transform_panel(self):
         self.canvas.viewport().update()
+        sel = self.selected_items()
+        if sel and not self._restoring:
+            k = self.bed_index_of_item(sel[0])
+            if k != self.bed_i:
+                self.set_active_bed(k)
         self.refresh_image_panel()
         sel = self.selected_items()
         self.grp_obj.setEnabled(bool(sel))
@@ -4705,8 +4990,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         r = self.selection_rect(sel)
         self._updating = True
-        self.sp_x.setValue(r.left())
-        self.sp_y.setValue(r.top())       # con Y hacia arriba, top() = Y mínima
+        b = self.beds[self.bed_index_at(r.center().x(), r.center().y())]
+        self.sp_x.setValue(r.left() - b["ox"])
+        self.sp_y.setValue(r.top() - b["oy"])       # con Y hacia arriba, top() = Y mínima
         self.sp_w.setValue(r.width())
         self.sp_h.setValue(r.height())
         self.lbl_obj.setText(sel[0].name if len(sel) == 1 else f"{len(sel)} objetos")
@@ -4731,7 +5017,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 kx = ky = k
             self.scale_items(sel, kx, ky)
             r = self.selection_rect(sel)
-        dx, dy = self.sp_x.value() - r.left(), self.sp_y.value() - r.top()
+        b = self.beds[self.bed_index_at(r.center().x(), r.center().y())]
+        dx, dy = self.sp_x.value() + b["ox"] - r.left(), self.sp_y.value() + b["oy"] - r.top()
         for it in sel:
             it.moveBy(dx, dy)
         self.refresh_transform_panel()
@@ -4786,7 +5073,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._est_timer.start()
 
     def update_estimate(self):
-        job = build_job(self.all_items(), self.layers)
+        job = self.bed_job()
         if not job:
             self.lbl_est.setText("Tiempo estimado: —")
             return
@@ -4809,7 +5096,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _signature(self):
         items = sorted((self._item_sig(i) for i in self.all_items()), key=repr)
         lays = tuple((l.color, l.speed, l.power, l.passes, l.enabled, l.show) for l in self.layers)
-        return (tuple(items), lays)
+        beds = tuple((b["name"], b["machine"], b["ox"], b["oy"], bool(b.get("cut"))) for b in self.beds)
+        return (tuple(items), lays, beds)
 
     def _capture(self):
         import copy
@@ -4825,6 +5113,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 items.append(("v", it.name, list(it.shapes), None, set(it.hidden_colors), pos,
                               (t.m11(), t.m22()), it.zValue(), it.locked))
         return dict(items=items, layers=[dataclasses.replace(l) for l in self.layers],
+                    beds=copy.deepcopy(self.beds), bed_i=self.bed_i,
                     sig=self._signature())
 
     def push_undo(self):
@@ -4871,6 +5160,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._clear_cut_marker()
             for it in self.all_items():
                 self.scene.removeItem(it)
+            if st.get("beds"):
+                self.plates[self.plate_i]["beds"][:] = copy.deepcopy(st["beds"])
+                self.plates[self.plate_i]["bed_i"] = st.get("bed_i", 0)
             for t in st["items"]:
                 self._make_item(t)
             if shared_params:
@@ -4891,6 +5183,8 @@ class MainWindow(QtWidgets.QMainWindow):
         finally:
             self._restoring = False
         st["sig"] = self._signature()     # los objetos nuevos tienen otra identidad
+        self._activate_machine(self._bed_machine(self.bed)["id"])
+        self.draw_bed()
         self._undo_timer.stop()
         self.refresh_transform_panel()
         self.update_estimate()
@@ -4932,18 +5226,26 @@ class MainWindow(QtWidgets.QMainWindow):
             n = len(self.all_items())
         else:
             n = len(p["state"]["items"]) if p["state"] else 0
-        return f"{p['name']}  ({n})" if n else p["name"]
+        txt = f"{p['name']}  ({n})" if n else p["name"]
+        nb = len(p["beds"])
+        if nb > 1:
+            done = sum(1 for b in p["beds"] if b.get("cut"))
+            txt += f"  · {done}/{nb} ✓"
+        elif p["beds"][0].get("cut"):
+            txt += "  ✓"
+        return txt
 
     def _refresh_plate_labels(self):
         if hasattr(self, "lbl_plate_machine"):
-            self.lbl_plate_machine.setText(f"Máquina de «{self.plates[self.plate_i]['name']}»: ")
+            self.lbl_plate_machine.setText(f"Máquina de «{self.bed['name']}»: ")
         for i in range(len(self.plates)):
             self.plate_tabs.setTabText(i, self._plate_label(i))
-            m = self._machine_by_id(self._plate_machine_id(i))
-            if m:
-                self.plate_tabs.setTabToolTip(
-                    i, f"Máquina: {m['name']} ({m['bed_w']:g} × {m['bed_h']:g} mm)\n"
-                       "Doble clic para renombrar la cama")
+            lines = []
+            for b in self.plates[i]["beds"]:
+                m = self._bed_machine(b)
+                lines.append(f"{'✓' if b.get('cut') else '○'} {b['name']}: {m['name']} "
+                             f"({m['bed_w']:g} × {m['bed_h']:g} mm)")
+            self.plate_tabs.setTabToolTip(i, "\n".join(lines) + "\nDoble clic para renombrar la hoja")
 
     def switch_plate(self, i):
         if i < 0 or i == self.plate_i or i >= len(self.plates):
@@ -4951,9 +5253,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._save_current_plate()
         self.plate_i = i
         p = self.plates[i]
-        self._activate_machine(self._plate_machine_id(i))
+        self._activate_machine(self._bed_machine(self.bed)["id"])
         st = p["state"] or dict(items=[], layers=[], sig=None)
         self._restore(st, shared_params=True)
+        self.draw_bed()
+        self.fit_view()
         self.sync_layers()
         if p["undo"]:
             self._undo, self._undo_i = p["undo"], p["undo_i"]
@@ -4969,18 +5273,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._save_current_plate()
         n = len(self.plates) + 1
         names = {p["name"] for p in self.plates}
-        while f"Cama {n}" in names:
+        while f"Hoja {n}" in names:
             n += 1
-        # la cama nueva usa la máquina de la cama desde la que se creó
-        self.plates.append(dict(name=name or f"Cama {n}", state=None, undo=None, undo_i=-1,
-                                machine=self.plates[self.plate_i].get("machine", self.cfg.active_id)))
+        # la hoja nueva empieza con una cama de la misma máquina que la cama activa
+        self.plates.append(dict(name=name or f"Hoja {n}", state=None, undo=None, undo_i=-1, bed_i=0,
+                                beds=[self._new_bed_dict("Cama 1", self._bed_machine(self.bed)["id"])]))
         self.plate_tabs.addTab(self.plates[-1]["name"])
         self.plate_tabs.setCurrentIndex(len(self.plates) - 1)
         self._mark_dirty()
 
     def close_plate(self, i):
         if len(self.plates) < 2:
-            QtWidgets.QMessageBox.information(self, APP_NAME, "Siempre debe quedar al menos una cama.")
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Siempre debe quedar al menos una hoja.")
             return
         if i == self.plate_i:
             empty = not self.all_items()
@@ -5014,21 +5318,23 @@ class MainWindow(QtWidgets.QMainWindow):
     def rename_plate(self, i):
         if i < 0:
             return
-        name, ok = QtWidgets.QInputDialog.getText(self, "Renombrar cama", "Nombre:",
+        name, ok = QtWidgets.QInputDialog.getText(self, "Renombrar hoja", "Nombre de la hoja:",
                                                   text=self.plates[i]["name"])
         if ok and name.strip():
             self.plates[i]["name"] = name.strip()
             self._refresh_plate_labels()
             self._mark_dirty()
 
-    def _plate_job(self, i):
-        """Trabajo de una cama sin cambiar de pestaña (los objetos se recrean fuera de la escena)."""
+    def plate_bed_jobs(self, i):
+        """[(índice_cama, cama, trabajo en coordenadas de la cama)] de la hoja i."""
         import copy
+        beds = self.plates[i]["beds"]
         if i == self.plate_i:
-            return build_job(self.all_items(), self.layers)
+            return [(k, b, self.bed_job(k, layers=self._layers_for_bed(b, self.layers)))
+                    for k, b in enumerate(beds)]
         st = self.plates[i]["state"]
         if not st or not st["items"]:
-            return []
+            return [(k, b, []) for k, b in enumerate(beds)]
         items = []
         for t in st["items"]:
             kind, name, data, w, extra, pos, (sx, sy), z = t[:8]
@@ -5036,12 +5342,17 @@ class MainWindow(QtWidgets.QMainWindow):
             it.setTransform(QtGui.QTransform.fromScale(sx, sy))
             it.setPos(*pos)
             items.append(it)
-        layers = []
-        store = self._profiles_of(self._plate_machine_id(i))
-        for l in st["layers"]:
+        return [(k, b, self.bed_job(k, items, beds, self._layers_for_bed(b, st["layers"])))
+                for k, b in enumerate(beds)]
+
+    def _layers_for_bed(self, b, layers):
+        """Capas con los parámetros de la máquina de la cama b (orden, Mostrar y Salida de la hoja)."""
+        store = self._profiles_of(self._bed_machine(b)["id"])
+        out = []
+        for l in layers:
             base = store.get(l.color, l)
-            layers.append(Layer(l.color, l.enabled, base.speed, base.power, base.passes, l.show, base.name))
-        return build_job(items, layers)
+            out.append(Layer(l.color, l.enabled, base.speed, base.power, base.passes, l.show, base.name))
+        return out
 
     def _write_gcode(self, job, path, plate_name, machine=None):
         m = machine or self.cfg.machine()
@@ -5057,19 +5368,39 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def export_all_plates(self):
         self._save_current_plate()
-        jobs = [(i, self._plate_job(i)) for i in range(len(self.plates))]
-        jobs = [(i, j) for i, j in jobs if j]
+        jobs = []
+        for i, p in enumerate(self.plates):
+            for k, b, job in self.plate_bed_jobs(i):
+                if job:
+                    jobs.append((p, b, job))
         if not jobs:
             QtWidgets.QMessageBox.information(self, APP_NAME, "Ninguna cama tiene algo que exportar.")
             return
+        pending = [j for j in jobs if not j[1].get("cut")]
+        if len(pending) != len(jobs):
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle(APP_NAME)
+            box.setText(f"Hay {len(jobs)} camas con trabajo; {len(jobs) - len(pending)} ya están "
+                        "marcadas como cortadas.\n¿Qué quieres exportar?")
+            b_pend = box.addButton(f"Solo pendientes ({len(pending)})", QtWidgets.QMessageBox.AcceptRole)
+            b_all = box.addButton(f"Todas ({len(jobs)})", QtWidgets.QMessageBox.AcceptRole)
+            box.addButton("Cancelar", QtWidgets.QMessageBox.RejectRole)
+            box.exec_()
+            if box.clickedButton() is b_pend:
+                jobs = pending
+            elif box.clickedButton() is not b_all:
+                return
+            if not jobs:
+                return
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Carpeta donde guardar los G-code")
         if not folder:
             return
-        for k, (i, job) in enumerate(jobs, 1):
-            name = self.plates[i]["name"]
-            mach = self._machine_by_id(self._plate_machine_id(i))
-            path = os.path.join(folder, f"{k:02d}_{self._safe(mach['name'])}_{self._safe(name)}.gcode")
-            n = self._write_gcode(job, path, name, mach)
+        for k, (p, b, job) in enumerate(jobs, 1):
+            mach = self._bed_machine(b)
+            label = f"{p['name']} / {b['name']}"
+            path = os.path.join(folder, f"{k:02d}_{self._safe(mach['name'])}_{self._safe(p['name'])}_"
+                                        f"{self._safe(b['name'])}.gcode")
+            n = self._write_gcode(job, path, label, mach)
             self.log(f"G-code guardado: {path} ({n} líneas)")
         QtWidgets.QMessageBox.information(
             self, APP_NAME, f"Se exportaron {len(jobs)} archivos (uno por cama) en:\n{folder}\n\n"
@@ -5077,7 +5408,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "Recuerda: la Falcon lee el .gcode más reciente de la tarjeta; copia uno a la vez.")
 
     def open_preview(self):
-        job = build_job(self.all_items(), self.layers)
+        job = self.bed_job()
         if not job:
             QtWidgets.QMessageBox.information(self, APP_NAME,
                                               "No hay nada que previsualizar (¿capas sin salida?).")
@@ -5091,7 +5422,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.preview_item = None
         if not on:
             return
-        job = build_job(self.all_items(), self.layers)
+        job = self.bed_job()
         if not job:
             self.act_preview.setChecked(False)
             return
@@ -5129,7 +5460,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ───────────────────────── G-code ─────────────────────────
     def prepare_job(self, for_machine=True):
-        job = build_job(self.all_items(), self.layers)
+        job = self.bed_job()
         if not job:
             QtWidgets.QMessageBox.information(self, APP_NAME,
                                               "No hay nada que cortar (¿capas desactivadas?).")
@@ -5154,7 +5485,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def export_gcode(self):
         """Exporta para la tarjeta SD/TF: siempre en coordenadas absolutas de la cama,
         con la cabecera '; Bounds:' para que la Falcon haga el encuadre con el primer pulso."""
-        job = build_job(self.all_items(), self.layers)
+        job = self.bed_job()
         if not job:
             QtWidgets.QMessageBox.information(self, APP_NAME,
                                               "No hay nada que exportar (¿capas desactivadas?).")
@@ -5167,7 +5498,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
             if r != QtWidgets.QMessageBox.Yes:
                 return
-        pname = self.plates[self.plate_i]["name"]
+        pname = self.bed["name"] if len(self.beds) == 1 else f"{self.plates[self.plate_i]['name']} - {self.bed['name']}"
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self, f"Guardar G-code de «{pname}» para {self.cfg.machine()['name']}",
             f"{self._safe(self.cfg.machine()['name'])}_{self._safe(pname)}.gcode",
@@ -5252,7 +5583,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_grbl.setText(st["state"])
         self.lbl_pos.setText(f"X {x:.2f}   Y {y:.2f}")
         self.lbl_state.setText(f"{st['state']}   X {x:.1f}  Y {y:.1f}")
-        self.head_item.setPos(x, y)
+        self.head_item.setPos(self.bed["ox"] + x, self.bed["oy"] + y)
         self.head_item.setVisible(True)
 
     def on_progress(self, done, total):

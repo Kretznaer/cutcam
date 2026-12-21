@@ -63,18 +63,26 @@ Para repetir un corte más adelante:
 - Los proyectos `.laserpy` guardados con versiones anteriores se siguen abriendo. Al guardarlos se proponen como `.cutcam`.
 - El título de la ventana muestra un **•** cuando hay cambios sin guardar. Al cerrar o abrir otro proyecto, CutCAM te ofrece guardarlos.
 
-## Camas y máquinas (como las placas e impresoras de un slicer)
+## Hojas y camas (como las placas de un slicer)
 
-Encima del lienzo hay **pestañas de camas**: Cama 1, Cama 2… Pulsa **＋ Nueva cama** o **Ctrl+T** para agregar una.
-- Cada cama guarda **su propio diseño**, su historial de deshacer y su *Mostrar*, *Salida* y orden de capas.
-- **Cada cama tiene su máquina.** Debajo de las pestañas está **Máquina de «Cama N»**, que muestra y cambia la máquina de la cama activa.
-  - Al cambiar de pestaña, el lienzo pasa a la cama y a los parámetros de capa de esa máquina.
-  - Una **cama nueva empieza con la máquina de la cama desde la que la creaste**.
-  - La máquina de cada cama aparece al pasar el ratón sobre su pestaña.
-- La pestaña indica cuántos objetos tiene. Doble clic para renombrarla, arrastrar para ordenarla, ✕ para cerrarla.
-- **Exportar G-code (Ctrl+E):** exporta la cama activa para su máquina.
-- **Archivo → Exportar todas las camas (Ctrl+Shift+E):** un archivo por cama, cada uno con la potencia y los parámetros de su máquina, y con el nombre de la máquina en el archivo: `01_Falcon_taller_Cama_1.gcode`, `02_K40_CO2_Llaveros.gcode`…
-- Flujo típico: preparas todas las camas, cortas la primera y, cuando termina, envías la siguiente, sin volver a cargar ni a configurar nada.
+**Hojas:** las pestañas sobre el lienzo son hojas de trabajo (Hoja 1, Hoja 2…). Se crean con **＋ Nueva hoja** o **Ctrl+T**. Doble clic en la pestaña para renombrarla.
+
+**Camas:** cada hoja puede tener **varias camas a la vista, una al lado de la otra**. Sirve para gestionar varios cortes a la vez y ver cuáles están listos. Para agregar una, usa **＋ Agregar cama a esta hoja** o el clic derecho en una zona vacía.
+
+- Cada cama muestra arriba su **nombre y su máquina**, y en la esquina superior derecha la casilla **☐ Cortada**.
+  - Al marcarla, la cama se pinta de verde.
+  - La pestaña resume el avance, por ejemplo «Hoja 1 · 2/3 ✓».
+- **Cama activa** (borde azul): se elige con un clic en ella, o seleccionando uno de sus objetos.
+  - Las reglas, las coordenadas X/Y y la máquina mostrada son las de la cama activa.
+  - Lo que se importa va a la cama activa.
+  - *Enviar al láser*, *Encuadrar*, *Vista previa* y *Exportar G-code (Ctrl+E)* trabajan sobre la cama activa, en sus propias coordenadas.
+- **Cada cama tiene su máquina:** se elige en **Máquina de «Cama N»**. Una cama u hoja nueva empieza con la máquina de la cama activa.
+- **Arrastrar un objeto** de una cama a otra lo cambia de cama.
+- **Clic derecho en una zona vacía de una cama:** activar, marcar como cortada o pendiente, renombrar, pegar aquí, agregar o eliminar la cama.
+- **Archivo → Exportar todas las camas (Ctrl+Shift+E):**
+  - Crea un archivo por cama de todas las hojas, cada uno con su máquina.
+  - Si hay camas marcadas como cortadas, pregunta si exportar **solo las pendientes** o todas.
+- El proyecto `.cutcam` guarda las hojas, sus camas, la máquina de cada una y cuáles están cortadas. Marcar una cama como cortada también se puede deshacer.
 
 ### Máquinas
 
