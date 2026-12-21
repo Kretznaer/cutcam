@@ -38,7 +38,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -2366,6 +2366,8 @@ def make_tool_icon(kind, size=24):
             else:
                 p.drawRect(QtCore.QRectF(6, 3 + i * 7, 12, 4))
     elif kind in ("rot_ccw", "rot_cw", "rot_180"):
+        ink = acc                                   # mismo azul que el resto de íconos
+        p.setPen(QtGui.QPen(ink, 2.2, Qt.SolidLine, Qt.RoundCap))
         p.setBrush(Qt.NoBrush)
         rect = QtCore.QRectF(5, 5, s - 10, s - 10)
         ccw = kind != "rot_cw"
