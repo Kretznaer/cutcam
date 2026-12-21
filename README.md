@@ -121,6 +121,23 @@ Funciona como las tijeras de Illustrator:
 
 Cada tramo queda como un objeto propio, así que puedes asignarle otra capa, borrarlo o moverlo.
 
+## Menú del clic derecho
+
+Con clic derecho sobre un trazo, imagen o selección se abre un menú con:
+- **Cortar (Ctrl+X), Copiar (Ctrl+C) y Pegar aquí (Ctrl+V).**
+  - *Pegar aquí* coloca la esquina inferior izquierda donde hiciste clic.
+  - Con Ctrl+V se pega desplazado 5 mm cada vez.
+  - Se puede copiar en una cama y pegar en otra.
+- **Duplicar (Ctrl+D)** y **Eliminar (Supr)**.
+- **Agrupar (Ctrl+G)** y **Desagrupar (Ctrl+Shift+G)**.
+- **Bloquear (Ctrl+L)** y **Desbloquear (Ctrl+Shift+L).**
+  - Un objeto bloqueado **no se puede mover, borrar, escalar, rotar, reflejar, cortar con las tijeras ni cambiar de capa**.
+  - Sí se puede seleccionar, copiar y enviar al láser.
+  - Al seleccionarlo se ve un **candado** pequeño en blanco y negro en su esquina superior derecha.
+  - El bloqueo se guarda en el proyecto. Las copias que pegues salen desbloqueadas.
+
+Todo esto también está en el menú **Editar**.
+
 ## Alinear y transformar
 
 Debajo de la barra principal está la paleta **Alinear y transformar**:

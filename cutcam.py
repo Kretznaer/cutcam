@@ -37,7 +37,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -978,8 +978,10 @@ def project_to_dict(plates, active, layer_store, machine):
     for p in plates:
         st = p["state"] or dict(items=[], layers=[])
         items = []
-        for kind, name, data, w, extra, pos, (sx, sy), z in st["items"]:
-            base = dict(kind=kind, name=name, pos=list(pos), scale=[sx, sy], z=z)
+        for t in st["items"]:
+            kind, name, data, w, extra, pos, (sx, sy), z = t[:8]
+            base = dict(kind=kind, name=name, pos=list(pos), scale=[sx, sy], z=z,
+                        locked=bool(t[8]) if len(t) > 8 else False)
             if kind == "i":
                 base.update(image=_img_to_b64(data), width=w, settings=dict(extra.__dict__))
             else:
@@ -1011,10 +1013,11 @@ def project_from_dict(d):
                     if hasattr(s, k):
                         setattr(s, k, type(getattr(s, k))(v))
                 items.append(("i", it["name"], _img_from_b64(it["image"]), float(it["width"]), s,
-                              pos, sc, z))
+                              pos, sc, z, bool(it.get("locked", False))))
             else:
                 shapes = [(c, [np.array(q, dtype=float) for q in polys]) for c, polys in it["shapes"]]
-                items.append(("v", it["name"], shapes, None, set(it.get("hidden", [])), pos, sc, z))
+                items.append(("v", it["name"], shapes, None, set(it.get("hidden", [])), pos, sc, z,
+                              bool(it.get("locked", False))))
         layers = [Layer(l["color"], bool(l.get("enabled", True)), show=bool(l.get("show", True)))
                   for l in p["layers"]]
         plates.append(dict(name=p["name"], state=dict(items=items, layers=layers, sig=None)))
@@ -1029,6 +1032,13 @@ def project_from_dict(d):
 # ════════════════════════════════════════════════════════════════════════
 #  LIENZO
 # ════════════════════════════════════════════════════════════════════════
+def set_item_locked(it, locked):
+    """Un objeto bloqueado no se puede mover, borrar, transformar ni cambiar de capa."""
+    it.locked = bool(locked)
+    it.setFlag(QtWidgets.QGraphicsItem.ItemIsMovable, not it.locked)
+    it.update()
+
+
 class DesignItem(QtWidgets.QGraphicsItem):
     """Objeto vectorial: una o varias formas [(color, [polilíneas])].
     Coordenadas locales en mm con Y hacia arriba."""
@@ -1041,6 +1051,7 @@ class DesignItem(QtWidgets.QGraphicsItem):
         self.name = name
         self.hidden_colors = set()
         self.on_change = None
+        self.locked = False
         if isinstance(shapes, dict):                       # compatibilidad: {color: [polys]}
             shapes = [(c, list(p)) for c, p in shapes.items()]
         self.set_shapes(shapes)
@@ -1278,6 +1289,7 @@ class ImageItem(QtWidgets.QGraphicsItem):
         self.src = gray
         self.settings = settings or ImageSettings()
         self.on_change = None
+        self.locked = False
         self._grid = None
         self._qimg = None
         self.dirty = True
@@ -1412,6 +1424,7 @@ class Canvas(QtWidgets.QGraphicsView):
     sig_cut_point = pyqtSignal(float, float, float)          # x, y, tolerancia (mm)
     sig_cut_line = pyqtSignal(float, float, float, float)    # cuchilla
     sig_resize_info = pyqtSignal(float, float)               # ancho, alto mientras se escala
+    sig_context = pyqtSignal(float, float, QtCore.QPoint)    # x, y en la cama + posición global
 
     DRAG_TOOLS = ("line", "rect", "ellipse", "polygon")
 
@@ -1433,7 +1446,8 @@ class Canvas(QtWidgets.QGraphicsView):
         self._pts = []
         self._temp = None
         # tiradores de redimensionado (los conecta la ventana principal)
-        self.get_sel = None        # () -> lista de objetos seleccionados
+        self.get_sel = None        # () -> lista de objetos seleccionados (editables)
+        self.get_locked = None     # () -> objetos seleccionados bloqueados
         self.get_rect = None       # (items) -> QRectF de la selección
         self.keep_ratio = None     # () -> bool (casilla "Mantener proporción")
         self._resize = None
@@ -1573,8 +1587,46 @@ class Canvas(QtWidgets.QGraphicsView):
                 return name, items, r
         return None, items, r
 
+    def contextMenuEvent(self, e):
+        if self.tool != "select":
+            return
+        DesignItem.pick_width = self._px_to_mm(10)
+        it = self.itemAt(e.pos())
+        while it is not None and not isinstance(it, (DesignItem, ImageItem)):
+            it = it.parentItem()
+        if it is not None and not it.isSelected():
+            self.scene().clearSelection()
+            it.setSelected(True)
+        p = self.mapToScene(e.pos())
+        self.sig_context.emit(p.x(), p.y(), e.globalPos())
+
+    @staticmethod
+    def draw_lock(painter, x, y):
+        """Candado pequeño en blanco y negro con esquina superior izquierda en (x, y) píxeles."""
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#000000"), 1.6))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawArc(QtCore.QRectF(x + 3, y, 8, 9), 0, 180 * 16)
+        painter.drawLine(QtCore.QPointF(x + 3, y + 4.5), QtCore.QPointF(x + 3, y + 6))
+        painter.drawLine(QtCore.QPointF(x + 11, y + 4.5), QtCore.QPointF(x + 11, y + 6))
+        painter.setBrush(QtGui.QColor("#ffffff"))
+        painter.drawRoundedRect(QtCore.QRectF(x + 1, y + 6, 12, 9), 1.5, 1.5)
+        painter.setBrush(QtGui.QColor("#000000"))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QtCore.QPointF(x + 7, y + 10.5), 1.6, 1.6)
+        painter.restore()
+
     def drawForeground(self, painter, rect):
         self.update_rulers()
+        if self.get_locked is not None and self.tool == "select":
+            for it in self.get_locked():
+                r = it.scene_rect()
+                q = self.mapFromScene(QtCore.QPointF(r.right(), r.bottom()))   # esquina sup. derecha
+                painter.save()
+                painter.resetTransform()
+                self.draw_lock(painter, q.x() + 3, q.y() - 17)
+                painter.restore()
         items, r = self._sel_and_rect()
         if r is None:
             return
@@ -2775,7 +2827,9 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QShortcut(QtGui.QKeySequence.Delete, self, self.delete_selected)
         QtWidgets.QShortcut(QtGui.QKeySequence.SelectAll, self, self.select_all)
         self.canvas.sig_cut_point.connect(self.cut_at_point)
-        self.canvas.get_sel = self.selected_items
+        self.canvas.sig_context.connect(self.context_menu)
+        self.canvas.get_sel = self.editable
+        self.canvas.get_locked = lambda: [i for i in self.selected_items() if i.locked]
         self.canvas.get_rect = self.selection_rect
         self.canvas.keep_ratio = lambda: self.chk_lock.isChecked()
         self.canvas.sig_resize_info.connect(
@@ -2829,11 +2883,18 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
         m.addSeparator()
         act(m, "Seleccionar todo", self.select_all, None, None)
-        act(m, "Duplicar", self.duplicate_selected, None, "Ctrl+D", True)
-        act(m, "Eliminar", self.delete_selected, QtWidgets.QStyle.SP_TrashIcon, None, True)
+        act(m, "Cortar", self.cut_selected, None, "Ctrl+X")
+        act(m, "Copiar", self.copy_selected, None, "Ctrl+C")
+        act(m, "Pegar", lambda: self.paste(), None, "Ctrl+V")
         m.addSeparator()
-        act(m, "Agrupar", self.group_selected, None, "Ctrl+G", True)
-        act(m, "Desagrupar", self.ungroup_selected, None, "Ctrl+Shift+G", True)
+        act(m, "Duplicar", self.duplicate_selected, None, "Ctrl+D")
+        act(m, "Eliminar", self.delete_selected, QtWidgets.QStyle.SP_TrashIcon, None)
+        m.addSeparator()
+        act(m, "Agrupar", self.group_selected, None, "Ctrl+G")
+        act(m, "Desagrupar", self.ungroup_selected, None, "Ctrl+Shift+G")
+        m.addSeparator()
+        act(m, "Bloquear", lambda: self.lock_selected(True), None, "Ctrl+L")
+        act(m, "Desbloquear", lambda: self.lock_selected(False), None, "Ctrl+Shift+L")
         m.addSeparator()
         act(m, "Rotar 90° antihorario", lambda: self.rotate_selection(90), None, None)
         act(m, "Rotar 90° horario", lambda: self.rotate_selection(-90), None, None)
@@ -3540,7 +3601,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.current_color = color
         self.canvas.color = color
         self._update_color_buttons()
-        sel = [i for i in self.selected_items() if isinstance(i, DesignItem)]
+        allsel = [i for i in self.selected_items() if isinstance(i, DesignItem)]
+        self._warn_locked(allsel, "cambiar de capa")
+        sel = self.editable(allsel)
         for it in sel:
             it.recolor(color)
             if not self.layer_for(color).enabled:
@@ -4060,8 +4123,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tbl.selectRow(r + d)
         self.on_items_changed()
 
+    def editable(self, items=None):
+        """Objetos seleccionados que se pueden modificar (no bloqueados)."""
+        items = self.selected_items() if items is None else items
+        return [i for i in items if not getattr(i, "locked", False)]
+
+    def _warn_locked(self, items, accion):
+        n = sum(1 for i in items if getattr(i, "locked", False))
+        if n:
+            self.statusBar().showMessage(f"🔒 {n} objeto(s) bloqueado(s): no se pueden {accion}.", 3500)
+
     def delete_selected(self):
-        for it in self.selected_items():
+        sel = self.selected_items()
+        self._warn_locked(sel, "borrar")
+        for it in self.editable(sel):
             self.scene.removeItem(it)
         self.sync_layers()
 
@@ -4088,7 +4163,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.on_items_changed()
 
     def center_selected(self):
-        sel = self.selected_items()
+        sel = self.editable()
         if sel:
             c = self.selection_rect(sel).center()
             for it in sel:
@@ -4116,7 +4191,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _rotate_selection(self, angle):
         """Gira la selección 'angle' grados (positivo = antihorario) alrededor de su centro."""
-        sel = self.selected_items()
+        self._warn_locked(self.selected_items(), "rotar")
+        sel = self.editable()
         if not sel or abs(angle % 360) < 1e-9:
             return
         r = self.selection_rect(sel)
@@ -4132,7 +4208,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f"Rotado {angle:g}°", 2000)
 
     def _mirror_selection(self, horizontal):
-        sel = self.selected_items()
+        self._warn_locked(self.selected_items(), "reflejar")
+        sel = self.editable()
         if not sel:
             return
         r = self.selection_rect(sel)
@@ -4148,12 +4225,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _align_selection(self, mode):
         """mode: left, hcenter, right, bottom, vcenter, top. Con un objeto (o 'Cama') se alinea
-        a la cama; con varios, a los límites de la selección."""
-        sel = self.selected_items()
+        a la cama; con varios, a los límites de la selección (los bloqueados no se mueven)."""
+        allsel = self.selected_items()
+        self._warn_locked(allsel, "mover")
+        sel = self.editable(allsel)
         if not sel:
             return
-        to_bed = self.cmb_align.currentIndex() == 1 or len(sel) == 1
-        T = QtCore.QRectF(0, 0, self.cfg.bed_w, self.cfg.bed_h) if to_bed else self.selection_rect(sel)
+        to_bed = self.cmb_align.currentIndex() == 1 or len(allsel) == 1
+        T = QtCore.QRectF(0, 0, self.cfg.bed_w, self.cfg.bed_h) if to_bed else self.selection_rect(allsel)
         for it in sel:
             r = it.scene_rect()
             dx = dy = 0.0
@@ -4174,7 +4253,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _distribute_selection(self, horizontal):
         """Reparte los objetos con la misma separación entre ellos (mínimo 3)."""
-        sel = self.selected_items()
+        self._warn_locked(self.selected_items(), "mover")
+        sel = self.editable()
         if len(sel) < 3:
             self.statusBar().showMessage("Selecciona al menos 3 objetos para distribuir.", 3000)
             return
@@ -4279,12 +4359,103 @@ class MainWindow(QtWidgets.QMainWindow):
             item.setSelected(True)
         return item
 
+    def _record(self, it):
+        import copy
+        t = it.transform()
+        pos = (it.pos().x(), it.pos().y())
+        if isinstance(it, ImageItem):
+            return ("i", it.name, it.src, it.rect.width(), copy.copy(it.settings), pos,
+                    (t.m11(), t.m22()), it.zValue(), it.locked)
+        return ("v", it.name, list(it.shapes), None, set(it.hidden_colors), pos,
+                (t.m11(), t.m22()), it.zValue(), it.locked)
+
+    def copy_selected(self):
+        sel = self.selected_items()
+        if not sel:
+            return
+        self.clipboard = [self._record(it) for it in sel]
+        r = self.selection_rect(sel)
+        self.clip_origin = (r.left(), r.top())
+        self._paste_n = 0
+        self.statusBar().showMessage(f"{len(sel)} objeto(s) copiado(s)", 2000)
+
+    def cut_selected(self):
+        sel = self.selected_items()
+        if not sel:
+            return
+        self.copy_selected()
+        self._step(self.delete_selected)
+
+    def paste(self, at=None):
+        """Pega lo copiado. 'at' = punto de la cama donde va la esquina inferior izquierda;
+        sin él, se pega desplazado 5 mm cada vez."""
+        if not getattr(self, "clipboard", None):
+            return
+
+        def do():
+            if at is not None:
+                off = (at[0] - self.clip_origin[0], at[1] - self.clip_origin[1])
+            else:
+                self._paste_n += 1
+                off = (5.0 * self._paste_n, -5.0 * self._paste_n)
+            self.scene.clearSelection()
+            for t in self.clipboard:
+                it = self._make_item(tuple(t[:8]) + (False,), off)     # las copias salen desbloqueadas
+                it.setSelected(True)
+            self.sync_layers()
+        self._step(do)
+        self.statusBar().showMessage(f"{len(self.clipboard)} objeto(s) pegado(s)", 2000)
+
+    def lock_selected(self, locked):
+        sel = self.selected_items()
+        if not sel:
+            return
+
+        def do():
+            for it in sel:
+                set_item_locked(it, locked)
+            self.on_items_changed()
+        self._step(do)
+        self.canvas.viewport().update()
+        self.statusBar().showMessage(("🔒 Bloqueado(s) " if locked else "🔓 Desbloqueado(s) ")
+                                     + f"{len(sel)} objeto(s)", 2000)
+
+    def context_menu(self, x, y, gpos):
+        sel = self.selected_items()
+        has = bool(sel)
+        n_locked = sum(1 for i in sel if i.locked)
+        n_edit = len(sel) - n_locked
+        n_vec = sum(1 for i in sel if isinstance(i, DesignItem) and not i.locked)
+        n_ung = sum(1 for i in sel if isinstance(i, DesignItem) and not i.locked and
+                    (len(i.shapes) > 1 or i.n_polys() > 1))
+        m = QtWidgets.QMenu(self)
+
+        def add(text, slot, enabled=True, sc=None):
+            a = m.addAction(text, slot)
+            if sc:
+                a.setShortcut(QtGui.QKeySequence(sc))
+            a.setEnabled(enabled)
+            return a
+        add("Cortar", self.cut_selected, n_edit > 0, "Ctrl+X")
+        add("Copiar", self.copy_selected, has, "Ctrl+C")
+        add("Pegar aquí", lambda: self.paste((x, y)), bool(getattr(self, "clipboard", None)), "Ctrl+V")
+        m.addSeparator()
+        add("Duplicar", lambda: self._step(self.duplicate_selected), has, "Ctrl+D")
+        add("Eliminar", lambda: self._step(self.delete_selected), n_edit > 0, "Supr")
+        m.addSeparator()
+        add("Agrupar", lambda: self._step(self.group_selected), n_vec > 1, "Ctrl+G")
+        add("Desagrupar", lambda: self._step(self.ungroup_selected), n_ung > 0, "Ctrl+Shift+G")
+        m.addSeparator()
+        add("🔒 Bloquear", lambda: self.lock_selected(True), n_edit > 0, "Ctrl+L")
+        add("🔓 Desbloquear", lambda: self.lock_selected(False), n_locked > 0, "Ctrl+Shift+L")
+        m.exec_(gpos)
+
     def select_all(self):
         for it in self.all_items():
             it.setSelected(True)
 
     def group_selected(self):
-        sel = [i for i in self.selected_items() if isinstance(i, DesignItem)]
+        sel = [i for i in self.editable() if isinstance(i, DesignItem)]
         if len(sel) < 2:
             return
         shapes = [sh for it in sel for sh in it.scene_shapes()]
@@ -4296,7 +4467,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sync_layers()
 
     def ungroup_selected(self):
-        sel = [i for i in self.selected_items() if isinstance(i, DesignItem)]
+        sel = [i for i in self.editable() if isinstance(i, DesignItem)]
         n = 0
         for it in sel:
             shapes = it.scene_shapes()
@@ -4321,7 +4492,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ───────────────────────── herramienta Cortar ─────────────────────────
     def _cut_targets(self):
-        return [i for i in self.design_items()]
+        return [i for i in self.design_items() if not i.locked and i.isVisible()]
 
     def replace_item_polys(self, it, cuts):
         """cuts: {(índice_forma, índice_trazo): [tramos en coord. de cama]}.
@@ -4457,7 +4628,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def apply_transform_panel(self):
         if self._updating:
             return
-        sel = self.selected_items()
+        self._warn_locked(self.selected_items(), "mover ni escalar")
+        sel = self.editable()
         if not sel:
             return
         r = self.selection_rect(sel)
@@ -4498,7 +4670,8 @@ class MainWindow(QtWidgets.QMainWindow):
         it.moveBy(r0.left() - r1.left(), r0.top() - r1.top())
 
     def scale_percent(self):
-        sel = self.selected_items()
+        self._warn_locked(self.selected_items(), "escalar")
+        sel = self.editable()
         for sp in (self.sp_sx, self.sp_sy):
             sp.interpretText()
         kx = self.sp_sx.value() / 100.0
@@ -4541,8 +4714,10 @@ class MainWindow(QtWidgets.QMainWindow):
         t, p = it.transform(), it.pos()
         if isinstance(it, ImageItem):
             return ("i", id(it.src), round(it.rect.width(), 4), round(p.x(), 4), round(p.y(), 4),
-                    round(t.m11(), 6), round(t.m22(), 6), tuple(sorted(it.settings.__dict__.items())))
-        return ("v", id(it.shapes), round(p.x(), 4), round(p.y(), 4), round(t.m11(), 6), round(t.m22(), 6))
+                    round(t.m11(), 6), round(t.m22(), 6), tuple(sorted(it.settings.__dict__.items())),
+                    it.locked)
+        return ("v", id(it.shapes), round(p.x(), 4), round(p.y(), 4), round(t.m11(), 6), round(t.m22(), 6),
+                it.locked)
 
     def _signature(self):
         items = sorted((self._item_sig(i) for i in self.all_items()), key=repr)
@@ -4558,10 +4733,10 @@ class MainWindow(QtWidgets.QMainWindow):
             pos = (it.pos().x(), it.pos().y())
             if isinstance(it, ImageItem):
                 items.append(("i", it.name, it.src, it.rect.width(), copy.copy(it.settings), pos,
-                              (t.m11(), t.m22()), it.zValue()))
+                              (t.m11(), t.m22()), it.zValue(), it.locked))
             else:
                 items.append(("v", it.name, list(it.shapes), None, set(it.hidden_colors), pos,
-                              (t.m11(), t.m22()), it.zValue()))
+                              (t.m11(), t.m22()), it.zValue(), it.locked))
         return dict(items=items, layers=[dataclasses.replace(l) for l in self.layers],
                     sig=self._signature())
 
@@ -4581,6 +4756,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self._undo_i = len(self._undo) - 1
         self._update_undo_actions()
 
+    def _make_item(self, t, offset=(0.0, 0.0)):
+        """Crea un objeto en la escena a partir de su registro (captura/portapapeles/proyecto)."""
+        import copy
+        kind, name, data, w, extra, pos, (sx, sy), z = t[:8]
+        locked = t[8] if len(t) > 8 else False
+        if kind == "i":
+            it = ImageItem(name, data, w, copy.copy(extra))
+        else:
+            it = DesignItem(name, data)
+            it.hidden_colors = set(extra)
+        self.scene.addItem(it)
+        it.setTransform(QtGui.QTransform.fromScale(sx, sy))
+        it.setPos(pos[0] + offset[0], pos[1] + offset[1])
+        it.setZValue(z)
+        set_item_locked(it, locked)
+        it.on_change = self.on_items_changed
+        return it
+
     def _restore(self, st, shared_params=False):
         """shared_params=True (cambio de cama): velocidad/potencia/pasadas se toman del perfil
         compartido de la máquina; de la cama solo se recuperan orden, Mostrar y Salida."""
@@ -4591,17 +4784,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._clear_cut_marker()
             for it in self.all_items():
                 self.scene.removeItem(it)
-            for kind, name, data, w, extra, pos, (sx, sy), z in st["items"]:
-                if kind == "i":
-                    it = ImageItem(name, data, w, copy.copy(extra))
-                else:
-                    it = DesignItem(name, data)
-                    it.hidden_colors = set(extra)
-                self.scene.addItem(it)
-                it.setTransform(QtGui.QTransform.fromScale(sx, sy))
-                it.setPos(*pos)
-                it.setZValue(z)
-                it.on_change = self.on_items_changed
+            for t in st["items"]:
+                self._make_item(t)
             if shared_params:
                 new = []
                 for l in st["layers"]:
@@ -4749,7 +4933,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not st or not st["items"]:
             return []
         items = []
-        for kind, name, data, w, extra, pos, (sx, sy), z in st["items"]:
+        for t in st["items"]:
+            kind, name, data, w, extra, pos, (sx, sy), z = t[:8]
             it = ImageItem(name, data, w, copy.copy(extra)) if kind == "i" else DesignItem(name, data)
             it.setTransform(QtGui.QTransform.fromScale(sx, sy))
             it.setPos(*pos)
