@@ -182,6 +182,15 @@ Funciona como las tijeras de Illustrator:
 
 Cada tramo queda como un objeto propio, así que puedes asignarle otra capa, borrarlo o moverlo.
 
+## Trazos fuera de la cama
+
+Lo que queda totalmente fuera de la cama nunca se envía al láser. Para lo que sale **en parte**, en la pestaña **Láser → Fuera de la cama** eliges:
+
+- **Recortar** (por defecto): se corta o graba solo la parte que está dentro de la cama; lo de afuera se ignora. En las imágenes se graba solo la zona que cae dentro.
+- **Omitir el trazo completo:** el trazo o la imagen que sale de la cama no se hace en absoluto.
+
+La vista previa, el aviso antes de iniciar y la exportación de G-code indican cuántos trazos estaban fuera y qué se hizo con ellos.
+
 ## Menú del clic derecho
 
 Con clic derecho sobre un trazo, imagen o selección se abre un menú con:

@@ -38,7 +38,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -557,15 +557,81 @@ class RasterOp:
         self.w, self.h = w, h
 
 
-def build_job(items, layers, start=(0.0, 0.0)):
-    """Primero las imágenes (grabado) y luego las capas vectoriales en su orden."""
-    job = []
+class Job(list):
+    """Lista de operaciones con un resumen de lo que quedó fuera de la cama."""
+    outside = 0          # objetos/trazos que salían de la cama
+    outside_mode = ""    # "clip" (recortados) o "skip" (omitidos)
+
+
+def clip_polyline(p, x0, y0, x1, y1, eps=1e-9):
+    """Recorta una polilínea al rectángulo [x0,x1]×[y0,y1]. Devuelve los tramos que quedan dentro."""
+    xs, ys = p[:, 0], p[:, 1]
+    if xs.min() >= x0 - eps and xs.max() <= x1 + eps and ys.min() >= y0 - eps and ys.max() <= y1 + eps:
+        return [p]
+    if xs.max() < x0 or xs.min() > x1 or ys.max() < y0 or ys.min() > y1:
+        return []
+    out, cur = [], []
+    for k in range(len(p) - 1):
+        ax, ay = p[k]
+        bx, by = p[k + 1]
+        dx, dy = bx - ax, by - ay
+        t0, t1, ok = 0.0, 1.0, True
+        for pp, qq in ((-dx, ax - x0), (dx, x1 - ax), (-dy, ay - y0), (dy, y1 - ay)):   # Liang–Barsky
+            if abs(pp) < 1e-15:
+                if qq < 0:
+                    ok = False
+                    break
+            else:
+                t = qq / pp
+                if pp < 0:
+                    t0 = max(t0, t)
+                else:
+                    t1 = min(t1, t)
+                if t0 > t1:
+                    ok = False
+                    break
+        if not ok:
+            if len(cur) > 1:
+                out.append(np.array(cur))
+            cur = []
+            continue
+        A = (ax + t0 * dx, ay + t0 * dy)
+        B = (ax + t1 * dx, ay + t1 * dy)
+        if cur and (abs(cur[-1][0] - A[0]) > 1e-7 or abs(cur[-1][1] - A[1]) > 1e-7):
+            if len(cur) > 1:
+                out.append(np.array(cur))
+            cur = []
+        if not cur:
+            cur = [A]
+        cur.append(B)
+        if t1 < 1.0:                      # sale del rectángulo en este segmento
+            out.append(np.array(cur))
+            cur = []
+    if len(cur) > 1:
+        out.append(np.array(cur))
+    # si era cerrada y empieza/termina dentro, une el último tramo con el primero
+    if len(out) > 1 and np.allclose(p[0], p[-1]) and np.allclose(out[0][0], out[-1][-1]):
+        out[0] = np.vstack([out[-1][:-1], out[0]])
+        out.pop()
+    return [o for o in out if len(o) > 1 and np.hypot(*np.diff(o, axis=0).T).sum() > 1e-6]
+
+
+def build_job(items, layers, start=(0.0, 0.0), clip=None, outside="clip"):
+    """Primero las imágenes (grabado) y luego las capas vectoriales en su orden.
+    clip=(x0, y0, x1, y1): rectángulo de la cama. Lo que sale de él se recorta (outside="clip")
+    o se omite el trazo/imagen entero (outside="skip")."""
+    job = Job()
+    job.outside_mode = outside
     for it in items:
         if getattr(it, "is_image", False) and it.settings.enabled:
             grid = it.processed_grid()
             if grid is not None and grid.any():
                 r = it.scene_rect()
-                job.append(RasterOp(it.settings, grid, r.left(), r.top(), r.width(), r.height()))
+                op = RasterOp(it.settings, grid, r.left(), r.top(), r.width(), r.height())
+                if clip is not None:
+                    op = _clip_raster(op, clip, outside, job)
+                if op is not None:
+                    job.append(op)
     pos = tuple(start)
     vitems = [i for i in items if not getattr(i, "is_image", False)]
     for lay in layers:
@@ -575,7 +641,16 @@ def build_job(items, layers, start=(0.0, 0.0)):
         for it in vitems:
             T = it.sceneTransform()
             for poly in it.layers.get(lay.color, []):
-                polys.append(transform_poly(T, poly))
+                q = transform_poly(T, poly)
+                if clip is not None:
+                    parts = clip_polyline(q, *clip)
+                    if len(parts) != 1 or parts[0] is not q:          # salía de la cama
+                        job.outside += 1
+                        if outside == "skip":
+                            continue
+                    polys.extend(parts)
+                else:
+                    polys.append(q)
         if polys:
             ordered = optimize_order(polys, pos)
             pos = tuple(ordered[-1][-1])
@@ -583,9 +658,34 @@ def build_job(items, layers, start=(0.0, 0.0)):
     return job
 
 
+def _clip_raster(op, clip, outside, job, eps=1e-6):
+    x0, y0, x1, y1 = clip
+    if op.x0 >= x0 - eps and op.y0 >= y0 - eps and op.x0 + op.w <= x1 + eps and op.y0 + op.h <= y1 + eps:
+        return op
+    job.outside += 1
+    if outside == "skip":
+        return None
+    ny, nx = op.grid.shape
+    c0 = int(math.ceil(max(0.0, (x0 - op.x0) / op.dx) - 1e-9))
+    c1 = int(math.floor(min(nx, (x1 - op.x0) / op.dx) + 1e-9))
+    # la fila 0 de la grilla es la de arriba (y máx.)
+    top = op.y0 + op.h
+    r0 = int(math.ceil(max(0.0, (top - y1) / op.dy) - 1e-9))
+    r1 = int(math.floor(min(ny, (top - y0) / op.dy) + 1e-9))
+    if c1 <= c0 or r1 <= r0:
+        return None
+    g = op.grid[r0:r1, c0:c1]
+    if not g.any():
+        return None
+    w, h = (c1 - c0) * op.dx, (r1 - r0) * op.dy
+    return RasterOp(op.s, np.ascontiguousarray(g), op.x0 + c0 * op.dx, top - r1 * op.dy, w, h)
+
+
 def translate_job(job, dx, dy):
     """Copia del trabajo desplazada (dx, dy): de coordenadas del lienzo a las de una cama."""
-    out = []
+    out = Job()
+    out.outside = getattr(job, "outside", 0)
+    out.outside_mode = getattr(job, "outside_mode", "")
     for op in job:
         if op.kind == "vector":
             out.append(VectorOp(op.layer, [p + [dx, dy] for p in op.polys]))
@@ -2207,6 +2307,12 @@ class PreviewDialog(QtWidgets.QDialog):
         note.setEnabled(False)
         note.setWordWrap(True)
         f.addRow(note)
+        out = main.outside_note(job)
+        if out:
+            w_out = QtWidgets.QLabel(out + "\n(se cambia en Láser → «Fuera de la cama»)")
+            w_out.setWordWrap(True)
+            w_out.setStyleSheet("color:#f57c00; font-weight:bold;")
+            f.addRow(w_out)
         sv.addWidget(g)
 
         g = QtWidgets.QGroupBox("Por capa (en orden de ejecución)")
@@ -3660,6 +3766,18 @@ class MainWindow(QtWidgets.QMainWindow):
         h.addWidget(self.cmb_start, 1)
         vv.addLayout(h)
         h = QtWidgets.QHBoxLayout()
+        h.addWidget(QtWidgets.QLabel("Fuera de la cama:"))
+        self.cmb_outside = QtWidgets.QComboBox()
+        self.cmb_outside.addItem("Recortar: hacer solo la parte de adentro", "clip")
+        self.cmb_outside.addItem("Omitir el trazo completo", "skip")
+        self.cmb_outside.setToolTip("Qué hacer con los trazos o imágenes que salen en parte de la cama.\n"
+                                    "Lo que está totalmente fuera nunca se envía.")
+        self.cmb_outside.setCurrentIndex(max(0, self.cmb_outside.findData(self.outside_mode())))
+        self.cmb_outside.currentIndexChanged.connect(
+            lambda i: (self.cfg.set("outside_mode", self.cmb_outside.itemData(i)), self.on_items_changed()))
+        h.addWidget(self.cmb_outside, 1)
+        vv.addLayout(h)
+        h = QtWidgets.QHBoxLayout()
         self.btn_frame = QtWidgets.QPushButton("Encuadrar")
         self.btn_frame.setToolTip("Recorre el contorno del trabajo con el láser apagado")
         self.btn_frame.clicked.connect(self.frame_job)
@@ -4450,8 +4568,22 @@ class MainWindow(QtWidgets.QMainWindow):
         i = self.bed_i if i is None else i
         b = beds[i]
         its = self.items_of_bed(i, items, beds)
-        job = build_job(its, self.layers if layers is None else layers, start=(b["ox"], b["oy"]))
+        m = self._bed_machine(b)
+        clip = (b["ox"], b["oy"], b["ox"] + float(m["bed_w"]), b["oy"] + float(m["bed_h"]))
+        job = build_job(its, self.layers if layers is None else layers, start=(b["ox"], b["oy"]),
+                        clip=clip, outside=self.outside_mode())
         return translate_job(job, -b["ox"], -b["oy"])
+
+    def outside_mode(self):
+        return "skip" if self.cfg.get("outside_mode", "clip", str) == "skip" else "clip"
+
+    def outside_note(self, job):
+        n = getattr(job, "outside", 0)
+        if not n:
+            return ""
+        if job.outside_mode == "skip":
+            return f"⚠ {n} trazo(s)/imagen(es) salen de la cama y se OMITEN por completo."
+        return f"⚠ {n} trazo(s)/imagen(es) salen de la cama: solo se hará la parte de adentro."
 
     def _fill_machine_combo(self):
         self.cmb_machine.blockSignals(True)
@@ -5912,6 +6044,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                         f"{self._safe(b['name'])}.gcode")
             n = self._write_gcode(job, path, label, mach)
             self.log(f"G-code guardado: {path} ({n} líneas)")
+            if self.outside_note(job):
+                self.log(f"   {label}: {self.outside_note(job)}")
         QtWidgets.QMessageBox.information(
             self, APP_NAME, f"Se exportaron {len(jobs)} archivos (uno por cama) en:\n{folder}\n\n"
             "Cada archivo lleva en su nombre la máquina de su cama.\n"
@@ -6018,6 +6152,8 @@ class MainWindow(QtWidgets.QMainWindow):
         n = self._write_gcode(job, path, pname)
         self.log(f"G-code de {pname} guardado: {path} ({n} líneas). Coordenadas absolutas: el "
                  "trabajo queda en la cama en la misma posición que ves en pantalla.")
+        if self.outside_note(job):
+            self.log("   " + self.outside_note(job))
 
     # ───────────────────────── máquina ─────────────────────────
     def refresh_ports(self):
@@ -6195,6 +6331,7 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Tamaño: {size[0]:.1f} × {size[1]:.1f} mm\n"
             f"Tiempo estimado: {int(t // 60)} min {int(t % 60)} s\n"
             f"Líneas de G-code: {len(lines)}\n\n"
+            + (self.outside_note(job) + "\n\n" if self.outside_note(job) else "") +
             "Usa gafas de protección, ventila el área y no dejes la máquina sola.\n"
             "¿Iniciar?")
         if r != QtWidgets.QMessageBox.Yes:
