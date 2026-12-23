@@ -38,7 +38,7 @@ except ImportError:  # la app sigue funcionando para diseñar/exportar
     serial = None
 
 APP_NAME = "CutCAM"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.6.0"
 PX_TO_MM = 25.4 / 96.0      # SVG: 96 px por pulgada
 CURVE_STEP_MM = 0.25        # resolución al convertir curvas en segmentos
 
@@ -1723,6 +1723,18 @@ class Canvas(QtWidgets.QGraphicsView):
 
     def drawForeground(self, painter, rect):
         self.update_rulers()
+        ghost = getattr(self, "pattern_ghost", None)
+        if ghost:
+            gp = QtGui.QPen(QtGui.QColor("#ff9800"))
+            gp.setCosmetic(True)
+            gp.setWidthF(1.2)
+            gp.setStyle(Qt.DashLine)
+            painter.save()
+            painter.setPen(gp)
+            painter.setBrush(Qt.NoBrush)
+            for q in ghost:
+                painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in q]))
+            painter.restore()
         if self.get_locked is not None and self.tool == "select":
             for it in self.get_locked():
                 r = it.scene_rect()
@@ -2419,6 +2431,18 @@ def make_tool_icon(kind, size=24):
         p.drawRect(QtCore.QRectF(13.5, 4.5, 2.2, 4))
         p.setBrush(acc)
         p.drawRect(QtCore.QRectF(6.5, 13, 11, 7.5))
+    elif kind in ("pattern_grid", "pattern_circ"):
+        p.setPen(Qt.NoPen)
+        if kind == "pattern_grid":
+            for i in range(3):
+                for j in range(3):
+                    p.setBrush(acc if (i, j) == (0, 2) else QtGui.QColor(30, 136, 229, 110))
+                    p.drawRoundedRect(QtCore.QRectF(3 + i * 6.5, 3 + j * 6.5, 5, 5), 1, 1)
+        else:
+            for k in range(8):
+                a = math.radians(90 + k * 45)
+                p.setBrush(acc if k == 0 else QtGui.QColor(30, 136, 229, 110))
+                p.drawEllipse(QtCore.QPointF(12 + 8 * math.cos(a), 12 - 8 * math.sin(a)), 2.6, 2.6)
     elif kind in ("flip_h", "flip_v"):
         p.setBrush(acc)
         p.setPen(Qt.NoPen)
@@ -2515,6 +2539,178 @@ class Ruler(QtWidgets.QWidget):
             p.drawLine(0, S - 1, self.width(), S - 1)
         else:
             p.drawLine(S - 1, 0, S - 1, self.height())
+
+
+class PatternDialog(QtWidgets.QDialog):
+    """Patrón: repite la selección en una cuadrícula (filas × columnas) o en círculo.
+    Muestra una vista previa naranja en el lienzo mientras se ajustan los valores."""
+
+    def __init__(self, win, sel_rect, bed_rect, settings):
+        super().__init__(win)
+        self.win, self.r, self.bed = win, sel_rect, bed_rect
+        self.setWindowTitle("Patrón")
+        st = settings
+        lay = QtWidgets.QVBoxLayout(self)
+        self.tabs = QtWidgets.QTabWidget()
+        lay.addWidget(self.tabs)
+
+        def dsb(v, lo, hi, suf=" mm", dec=2):
+            b = QtWidgets.QDoubleSpinBox(minimum=lo, maximum=hi, decimals=dec, suffix=suf)
+            b.setValue(v)
+            b.setKeyboardTracking(False)
+            return b
+
+        def isb(v, lo, hi):
+            b = QtWidgets.QSpinBox(minimum=lo, maximum=hi)
+            b.setValue(v)
+            b.setKeyboardTracking(False)
+            return b
+
+        # ── rectangular ──
+        w = QtWidgets.QWidget()
+        f = QtWidgets.QFormLayout(w)
+        self.cols = isb(int(st.get("cols", 3)), 1, 500)
+        self.rows = isb(int(st.get("rows", 2)), 1, 500)
+        self.gx = dsb(float(st.get("gx", 5)), -2000, 2000)
+        self.gy = dsb(float(st.get("gy", 5)), -2000, 2000)
+        self.mode = QtWidgets.QComboBox()
+        self.mode.addItems(["Espacio entre objetos", "Distancia entre centros"])
+        self.mode.setCurrentIndex(int(st.get("mode", 0)))
+        self.dirx = QtWidgets.QComboBox()
+        self.dirx.addItems(["Hacia la derecha →", "Hacia la izquierda ←"])
+        self.dirx.setCurrentIndex(int(st.get("dirx", 0)))
+        self.diry = QtWidgets.QComboBox()
+        self.diry.addItems(["Hacia abajo ↓", "Hacia arriba ↑"])
+        self.diry.setCurrentIndex(int(st.get("diry", 0)))
+        f.addRow("Columnas:", self.cols)
+        f.addRow("Filas:", self.rows)
+        f.addRow("Medir:", self.mode)
+        f.addRow("Separación horizontal:", self.gx)
+        f.addRow("Separación vertical:", self.gy)
+        f.addRow("Columnas:", self.dirx)
+        f.addRow("Filas:", self.diry)
+        f.labelForField(self.dirx).setText("Dirección columnas:")
+        f.labelForField(self.diry).setText("Dirección filas:")
+        self.tabs.addTab(w, make_tool_icon("pattern_grid"), "Rectangular")
+
+        # ── circular ──
+        w = QtWidgets.QWidget()
+        f = QtWidgets.QFormLayout(w)
+        self.n = isb(int(st.get("n", 6)), 2, 720)
+        self.total = dsb(float(st.get("total", 360)), 1, 360, " °", 1)
+        self.radius = dsb(float(st.get("radius", max(sel_rect.width(), sel_rect.height()) * 1.2)), 0.1, 5000)
+        self.cw = QtWidgets.QComboBox()
+        self.cw.addItems(["Antihorario ↺", "Horario ↻"])
+        self.cw.setCurrentIndex(int(st.get("cw", 0)))
+        self.rot = QtWidgets.QCheckBox("Girar cada copia hacia el centro")
+        self.rot.setChecked(bool(st.get("rot", True)))
+        f.addRow("Copias (en total):", self.n)
+        f.addRow("Ángulo total:", self.total)
+        f.addRow("Radio:", self.radius)
+        f.addRow("Sentido:", self.cw)
+        f.addRow("", self.rot)
+        hint = QtWidgets.QLabel("El centro del círculo queda debajo de la selección, a la distancia del radio.\n"
+                                "Con 360° las copias se reparten por todo el círculo.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray;")
+        f.addRow(hint)
+        self.tabs.addTab(w, make_tool_icon("pattern_circ"), "Circular")
+        self.tabs.setCurrentIndex(int(st.get("tab", 0)))
+
+        self.info = QtWidgets.QLabel()
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Crear copias")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        for wdg in (self.cols, self.rows, self.gx, self.gy, self.n, self.total, self.radius):
+            wdg.valueChanged.connect(self.update_preview)
+        for wdg in (self.mode, self.dirx, self.diry, self.cw):
+            wdg.currentIndexChanged.connect(self.update_preview)
+        self.rot.toggled.connect(self.update_preview)
+        self.tabs.currentChanged.connect(self.update_preview)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self._mode_changed(remember=False)
+        self.update_preview()
+
+    def _mode_changed(self, *_a, remember=True):
+        # al pasar a «entre centros» propone el paso que deja la separación actual
+        if not remember:
+            return
+        w, h = self.r.width(), self.r.height()
+        for b, size in ((self.gx, w), (self.gy, h)):
+            b.blockSignals(True)
+            b.setValue(b.value() + size if self.mode.currentIndex() == 1 else b.value() - size)
+            b.blockSignals(False)
+        self.update_preview()
+
+    def settings(self):
+        return dict(tab=self.tabs.currentIndex(), cols=self.cols.value(), rows=self.rows.value(),
+                    gx=self.gx.value(), gy=self.gy.value(), mode=self.mode.currentIndex(),
+                    dirx=self.dirx.currentIndex(), diry=self.diry.currentIndex(), n=self.n.value(),
+                    total=self.total.value(), radius=self.radius.value(), cw=self.cw.currentIndex(),
+                    rot=self.rot.isChecked())
+
+    def placements(self):
+        """Lista de (dx, dy, ángulo°) para cada copia NUEVA (sin contar el original)."""
+        out = []
+        if self.tabs.currentIndex() == 0:
+            w, h = self.r.width(), self.r.height()
+            px = self.gx.value() + (w if self.mode.currentIndex() == 0 else 0)
+            py = self.gy.value() + (h if self.mode.currentIndex() == 0 else 0)
+            sx = 1 if self.dirx.currentIndex() == 0 else -1
+            sy = -1 if self.diry.currentIndex() == 0 else 1          # Y hacia arriba en la cama
+            for j in range(self.rows.value()):
+                for i in range(self.cols.value()):
+                    if i or j:
+                        out.append((sx * i * px, sy * j * py, 0.0))
+        else:
+            n, tot, R = self.n.value(), self.total.value(), self.radius.value()
+            step = tot / n if tot >= 359.999 else tot / max(n - 1, 1)
+            if self.cw.currentIndex() == 1:
+                step = -step
+            for k in range(1, n):
+                a = math.radians(k * step)
+                # el original está arriba del centro (en (0, R) respecto al centro)
+                dx, dy = -R * math.sin(a), R * math.cos(a) - R
+                out.append((dx, dy, k * step if self.rot.isChecked() else 0.0))
+        return out
+
+    def update_preview(self, *_a):
+        pl = self.placements()
+        base = self.win.canvas._ghost_polys(self.win.selected_items())
+        npts = sum(len(p) for p in base) * max(len(pl), 1)
+        c = np.array([self.r.center().x(), self.r.center().y()])
+        if npts > 150000:                                     # demasiados puntos: solo contornos
+            rr = self.r
+            base = [np.array([[rr.left(), rr.top()], [rr.right(), rr.top()], [rr.right(), rr.bottom()],
+                              [rr.left(), rr.bottom()], [rr.left(), rr.top()]])]
+        ghost, allpts = [], [np.array([[self.r.left(), self.r.top()], [self.r.right(), self.r.bottom()]])]
+        for dx, dy, ang in pl:
+            t = math.radians(ang)
+            M = np.array([[math.cos(t), math.sin(t)], [-math.sin(t), math.cos(t)]])
+            for p in base:
+                q = (p - c) @ M + c + (dx, dy)
+                ghost.append(q)
+            allpts.append(np.array([[self.r.left() + dx, self.r.top() + dy],
+                                    [self.r.right() + dx, self.r.bottom() + dy]]))
+        self.win.canvas.pattern_ghost = ghost
+        self.win.canvas.viewport().update()
+        a = np.vstack(allpts + [np.asarray(g) for g in ghost])
+        W, H = a[:, 0].max() - a[:, 0].min(), a[:, 1].max() - a[:, 1].min()
+        out = (a[:, 0].min() < self.bed.left() - 0.01 or a[:, 0].max() > self.bed.right() + 0.01 or
+               a[:, 1].min() < self.bed.top() - 0.01 or a[:, 1].max() > self.bed.bottom() + 0.01)
+        txt = f"Se crearán <b>{len(pl)}</b> copia(s) · ocupa {W:.1f} × {H:.1f} mm"
+        if out:
+            txt += "<br><span style='color:#e53935'>⚠ Parte del patrón queda fuera de la cama.</span>"
+        self.info.setText(txt)
+
+    def done(self, r):
+        self.win.canvas.pattern_ghost = None
+        self.win.canvas.viewport().update()
+        super().done(r)
 
 
 class TextDialog(QtWidgets.QDialog):
@@ -3116,6 +3312,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "Pegar", lambda: self.paste(), None, "Ctrl+V")
         m.addSeparator()
         act(m, "Duplicar", self.duplicate_selected, None, "Ctrl+D")
+        a = act(m, "Patrón (repetir)…", self.pattern_selected, None, "Ctrl+Shift+D")
+        a.setIcon(make_tool_icon("pattern_grid"))
         act(m, "Eliminar", self.delete_selected, QtWidgets.QStyle.SP_TrashIcon, None)
         m.addSeparator()
         act(m, "Agrupar", self.group_selected, None, "Ctrl+G")
@@ -4766,6 +4964,49 @@ class MainWindow(QtWidgets.QMainWindow):
             new.setSelected(True)
         self.on_items_changed()
 
+    def pattern_selected(self):
+        """Patrón: repite la selección en cuadrícula o en círculo."""
+        sel = self.selected_items()
+        if not sel:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Selecciona primero el objeto que quieres repetir.")
+            return
+        r = self.selection_rect(sel)
+        bed = self.bed_rect(self.beds[self.bed_index_at(r.center().x(), r.center().y())])
+        try:
+            st = json.loads(self.cfg.get("pattern", "{}", str) or "{}")
+        except Exception:
+            st = {}
+        dlg = PatternDialog(self, r, bed, st)
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        self.cfg.set("pattern", json.dumps(dlg.settings()))
+        pl = dlg.placements()
+        if not pl:
+            return
+        recs = [self._record(it) for it in sel]
+
+        def do():
+            self.scene.clearSelection()
+            for dx, dy, ang in pl:
+                news = [self._make_item(tuple(t[:8]) + (False,), (dx, dy)) for t in recs]
+                if ang:
+                    c = np.array([r.center().x() + dx, r.center().y() + dy])
+                    t = math.radians(ang)
+                    R = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]])
+                    for it in news:
+                        if isinstance(it, ImageItem):
+                            it.rotate_about(ang, c)
+                        else:
+                            it.apply_affine(R, c)
+                for it in news:
+                    it.setSelected(True)
+            for it in sel:
+                it.setSelected(True)
+            self.sync_layers()
+            self.on_items_changed()
+        self._step(do)
+        self.statusBar().showMessage(f"Patrón: {len(pl)} copia(s) creada(s)", 3000)
+
     def center_selected(self):
         sel = self.editable()
         if sel:
@@ -4923,6 +5164,8 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
         btn("flip_h", "Simetría horizontal (espejo izquierda ↔ derecha)", lambda: self.mirror_selection(True), "Ctrl+H")
         btn("flip_v", "Simetría vertical (espejo arriba ↕ abajo)", lambda: self.mirror_selection(False), "Ctrl+J")
+        tb.addSeparator()
+        btn("pattern_grid", "Patrón: repetir la selección en cuadrícula o en círculo", self.pattern_selected)
         self.addToolBarBreak(Qt.TopToolBarArea)
         self.addToolBar(Qt.TopToolBarArea, tb)
 
@@ -5074,6 +5317,7 @@ class MainWindow(QtWidgets.QMainWindow):
         add("Pegar aquí", lambda: self.paste((x, y)), bool(getattr(self, "clipboard", None)), "Ctrl+V")
         m.addSeparator()
         add("Duplicar", lambda: self._step(self.duplicate_selected), has, "Ctrl+D")
+        add("Patrón (repetir)…", self.pattern_selected, has, "Ctrl+Shift+D")
         add("Eliminar", lambda: self._step(self.delete_selected), n_edit > 0, "Supr")
         m.addSeparator()
         add("Agrupar", lambda: self._step(self.group_selected), n_vec > 1, "Ctrl+G")

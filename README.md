@@ -211,6 +211,10 @@ Debajo de la barra principal está la paleta **Alinear y transformar**:
   - Los botones giran el ángulo del recuadro: antihorario (**Ctrl+R**) y horario (**Ctrl+Shift+R**). También hay un botón de 180°. El botón **Rotar** del panel usa el mismo ángulo y lo muestra en su nombre.
   - **Con el ratón:** al seleccionar algo aparece un círculo sobre el centro de la parte de arriba. Arrástralo para girar: se ve el contorno girado y el ángulo junto al cursor. Con **Shift** gira de 15 en 15°.
   - La selección gira alrededor de su centro.
+- **Patrón (repetir):** botón de cuadrícula al final de la paleta, **Ctrl+Shift+D**, menú *Editar* o clic derecho. Repite la selección:
+  - **Rectangular:** columnas × filas, con la separación medida entre objetos o entre centros, y la dirección (derecha/izquierda, abajo/arriba).
+  - **Circular:** número total de copias, ángulo total (360° = todo el círculo), radio y sentido; opcionalmente cada copia gira hacia el centro.
+  - Mientras ajustas los valores ves una vista previa naranja en el lienzo, el tamaño total y un aviso si algo queda fuera de la cama. Las copias son objetos independientes y se deshacen de una vez con Ctrl+Z.
 - **Simetría (espejo):** horizontal, de izquierda a derecha (**Ctrl+H**), y vertical, de arriba a abajo (**Ctrl+J**).
 
 Todo funciona con trazos, grupos, varios objetos e imágenes, y cada acción se puede deshacer con Ctrl+Z.
